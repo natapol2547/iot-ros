@@ -13,11 +13,12 @@ from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from iot_robot_perception.follow_gate import FollowGate
 from iot_robot_perception.inference import onnx_session
 from iot_robot_perception.reid import Gallery, ReidEncoder
 
@@ -99,6 +100,12 @@ class PersonDetector(Node):
         self.enroll_duration = self.declare_parameter(
             "enroll_duration", 2.0).value
         recent_size = self.declare_parameter("recent_size", 30).value
+        # JPEG in and out, for a detector on another computer than the camera: a raw
+        # 640 x 480 frame is 900 KB, about 220 Mbit/s at 30 Hz, too much for Wi-Fi
+        self.compressed = self.declare_parameter("compressed", False).value
+        # Detect only while the web controller is in this mode (follow_gate.py). Empty:
+        # always, as when the web controller starts this node itself
+        follow_mode = self.declare_parameter("follow_mode", "").value
 
         # Shoulder-to-hip length. It barely changes when the person turns sideways,
         # unlike shoulder width, and stays in view when the legs are cut off up close
@@ -122,17 +129,38 @@ class PersonDetector(Node):
 
         self.create_subscription(
             CameraInfo, "/camera/camera_info", self.on_camera_info, qos_profile_sensor_data)
-        self.create_subscription(
-            Image, "/camera/image_raw", self.on_image, LATEST_FRAME)
+        self.image_sub = None
+        self.gate = FollowGate(self, follow_mode)
         self.position_pub = self.create_publisher(
             PointStamped, "/person/position", 10)
-        self.debug_pub = self.create_publisher(
-            Image, "/person/debug_image", 10)
+        if self.compressed:
+            self.debug_pub = self.create_publisher(
+                CompressedImage, "/person/debug_image/compressed", 10)
+        else:
+            self.debug_pub = self.create_publisher(
+                Image, "/person/debug_image", 10)
         # The status line of the debug image as text, for the web controller
         self.status_pub = self.create_publisher(String, "/person/status", 10)
         # "~/" puts the services under the node name: /person_detector/enroll
         self.create_service(Trigger, "~/enroll", self.on_enroll)
         self.create_service(Trigger, "~/forget", self.on_forget)
+        self.update_image_subscription()
+        self.create_timer(0.25, self.update_image_subscription)
+
+    def update_image_subscription(self):
+        # Unsubscribing while idle also stops the camera node encoding JPEG for us
+        if self.gate.active and self.image_sub is None:
+            if self.compressed:
+                self.image_sub = self.create_subscription(
+                    CompressedImage, "/camera/image_raw/compressed", self.on_image,
+                    LATEST_FRAME)
+            else:
+                self.image_sub = self.create_subscription(
+                    Image, "/camera/image_raw", self.on_image, LATEST_FRAME)
+        elif not self.gate.active and self.image_sub is not None:
+            self.destroy_subscription(self.image_sub)
+            self.image_sub = None
+            self.people = []
 
     def on_camera_info(self, msg):
         # An uncalibrated camera publishes an all-zero matrix
@@ -232,7 +260,14 @@ class PersonDetector(Node):
             return
         fx, fy, cx, cy = self.camera_matrix
 
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+        if self.compressed:
+            frame = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                self.get_logger().warn("Cannot decode a compressed camera frame",
+                                       throttle_duration_sec=5.0)
+                return
+        else:
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         boxes, scores, keypoints = self.detect(frame)
 
@@ -297,7 +332,10 @@ class PersonDetector(Node):
         if self.debug_pub.get_subscription_count() > 0:
             self.draw_debug(frame, boxes, scores, people,
                             similarities, target, distance, stamp)
-            debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
+            if self.compressed:
+                debug_msg = self.bridge.cv2_to_compressed_imgmsg(frame, dst_format="jpg")
+            else:
+                debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
             debug_msg.header = msg.header
             self.debug_pub.publish(debug_msg)
 

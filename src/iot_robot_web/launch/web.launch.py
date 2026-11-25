@@ -17,6 +17,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "start_estopped", default_value="false",
             description="Engage the E-stop at every start (robot.launch.py sets true)"),
+        DeclareLaunchArgument(
+            "remote_person", default_value="false",
+            description="Person following runs on another computer "
+                        "(pixi run follow-person-remote); person mode waits for it"),
         Node(
             package="iot_robot_web",
             executable="web_controller",
@@ -27,6 +31,8 @@ def generate_launch_description():
                 "port": ParameterValue(LaunchConfiguration("port"), value_type=int),
                 "start_estopped": ParameterValue(
                     LaunchConfiguration("start_estopped"), value_type=bool),
+                "remote_person": ParameterValue(
+                    LaunchConfiguration("remote_person"), value_type=bool),
             }],
         ),
     ])

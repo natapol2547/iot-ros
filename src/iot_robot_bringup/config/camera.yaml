@@ -11,3 +11,6 @@ camera:
     # web page use without a conversion
     format: "RGB888"
     frame_id: camera_optical_frame
+    # ~/image_raw/compressed, encoded only while someone subscribes (a person detector on
+    # the laptop). 80 halves the size of the default 95 over Wi-Fi with no visible loss
+    jpeg_quality: 80

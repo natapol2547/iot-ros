@@ -214,6 +214,7 @@
     }
     const what = t.mode === "ball" ? "ball" : "person";
     if (t.mode_status === "starting") {
+      if (t.mode_detail) return t.mode_detail;
       return t.mode === "person"
         ? "Starting the person follower. Loading the detection models."
         : "Starting the ball follower";

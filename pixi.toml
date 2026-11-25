@@ -99,6 +99,9 @@ display = "ros2 launch iot_robot_description display.launch.py"
 mjcf = "xacro src/iot_robot_description/urdf/robot.urdf.xacro -o /tmp/iot_robot.urdf && ros2 run mujoco_ros2_control make_mjcf_from_robot_description.py --urdf /tmp/iot_robot.urdf --mujoco_inputs src/iot_robot_mujoco/mjcf/mujoco_inputs.xml --output src/iot_robot_mujoco/mjcf --add_free_joint --no-fuse --save_only"
 sim = { cmd = "ros2 launch iot_robot_mujoco sim.launch.py", depends-on = ["mjcf", "build"] }
 person = "ros2 launch iot_robot_perception person_webcam.launch.py"
+# Person following for the real robot, run on the laptop: the robot's camera over Wi-Fi as
+# JPEG, active while the robot's web page is in person mode (robot with remote_person:=true)
+follow-person-remote = "ros2 launch iot_robot_behavior person_follow.launch.py remote:=true use_sim_time:=false"
 web = "ros2 launch iot_robot_web web.launch.py use_sim_time:=true"
 
 [feature.sim.dependencies]
