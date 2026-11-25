@@ -111,6 +111,7 @@ pixi run ros2 run rqt_image_view rqt_image_view /ball/debug_image
 | `follow` | Ball detector + target follower |
 | `person` | Laptop webcam + person detector (Step 6) |
 | `follow-person` | Person detector + target follower in the sim (Step 6b) |
+| `follow-person-remote` | Person detector + target follower on the laptop for the real robot ([person following on the laptop](#person-following-on-the-laptop)) |
 | `enroll` | Calls `/person_detector/enroll`: remember the person nearest the image centre (Step 7) |
 | `forget` | Calls `/person_detector/forget`: clear the remembered person |
 | `bench-person` | Times every stage of the person detector on this computer and estimates its rate ([Running it on the Pi 4](#running-it-on-the-pi-4)) |
@@ -310,7 +311,9 @@ estimate against the depth camera. The error is below 1.5 % from 0.95 m to 3.7 m
 - **Accuracy:** after webcam calibration, distances at 1, 2 and 3 m matched a tape measure with
   the default `torso_ratio` of 0.29.
 - **Speed:** about 6–8 Hz on the development laptop while the simulation is running, and an
-  estimated 4–8 Hz on the Pi 4 (below). `pixi run -e robot bench-person` measures it.
+  estimated 4–8 Hz on the Pi 4 (below). `pixi run -e robot bench-person` measures it. The
+  robot's Pi, held at 600 MHz by an under-voltage supply, measured about 1 Hz, so person
+  following runs on the laptop ([below](#person-following-on-the-laptop)).
 
 #### Running it on the Pi 4
 
@@ -353,6 +356,63 @@ in `odom` between them; 8–10 Hz is comfortable. The Pi 4 should manage, with l
   - Not worth it here: the Raspberry Pi AI Camera (works on a Pi 4, but only YOLO11n-pose,
     quantized, at about 16 fps), a Coral USB accelerator (no current Python support), a
     Jetson Orin Nano (now $399, and a different camera stack).
+
+#### Person following on the laptop
+
+The detector and the follower can run on the laptop against the real robot. The Pi keeps
+the camera, the motors, the safety stops and the web page; the laptop receives the camera
+as JPEG and sends back velocity and gizmo commands.
+
+| | Pi 4 at 600 MHz (under-voltage) | Laptop, CPU only |
+|---|---|---|
+| Pose model per frame (`bench-person`) | 780 ms | 12 ms |
+| Detections per second, robot camera | about 1 | 16–17, every frame the Pi encodes |
+
+1. On the robot, set `IOT_ROBOT_ARGS=remote_person:=true` in `/etc/default/iot-robot` and
+   restart the service. Person mode on the web page then waits for the laptop instead of
+   starting the follower on the Pi.
+2. On the laptop: `pixi run follow-person-remote`.
+3. Choose Person on the web page. Raise both hands for 2 s to enroll.
+
+The laptop nodes run only while the web page is in person mode. The page publishes its
+mode on `/follow/mode` four times a second (`follow_gate.py`); the detector unsubscribes from
+the camera and the follower stops publishing within 1 s of hearing another mode or nothing,
+so closing the page, stopping the service or losing the link stops the follower, and
+`twist_mux` then lets the robot brake. While the detector is unsubscribed, the Pi does not
+encode JPEG at all.
+
+**Network.** Discovery uses multicast, so on the same Wi-Fi nothing else is needed. On
+different networks, connect both computers to Tailscale and give each the other's Tailscale
+address, since Tailscale carries no multicast:
+
+```bash
+# robot, /etc/default/iot-robot, then sudo systemctl restart iot-robot
+ROS_STATIC_PEERS=<laptop's Tailscale address>
+# laptop
+ROS_STATIC_PEERS=<robot's Tailscale address> pixi run follow-person-remote
+```
+
+- When the networks block a direct path, Tailscale relays the traffic (`tailscale status`
+  shows `relay`). Measured through a relay: about 8 Mbit/s and 65 ms each way. The camera
+  at 640 x 480, JPEG quality 80 (`camera.yaml`), is 55 KB a frame, about 7 Mbit/s at 16 Hz,
+  and arrived at the full 16 Hz. At the default quality of 95 a frame is 137 KB, too much
+  even for 2.4 GHz Wi-Fi: frames split into many packets and one lost packet loses the frame.
+- **Clocks must agree within a few tenths of a second.** `diff_drive_controller` drops
+  commands stamped more than 0.5 s ago (`cmd_vel_timeout`), so a laptop clock 1.5 s behind
+  the Pi's leaves the robot standing still, and one ahead keeps it driving after the laptop
+  stops. The web page reports a clock more than 0.25 s off. Check with `timedatectl`
+  ("System clock synchronized: yes"). Some networks block the default `ntp.ubuntu.com`;
+  another server fixes it:
+
+  ```bash
+  sudo mkdir -p /etc/systemd/timesyncd.conf.d
+  printf '[Time]\nNTP=time.google.com pool.ntp.org\n' |
+    sudo tee /etc/systemd/timesyncd.conf.d/ntp.conf
+  sudo systemctl restart systemd-timesyncd
+  ```
+- Turn off Wi-Fi power saving on the Pi, which otherwise delays packets to it by up to
+  a beacon interval: `sudo nmcli connection modify <Wi-Fi connection> 802-11-wireless.powersave 2`,
+  then `sudo nmcli connection up <Wi-Fi connection>`.
 
 #### Exporting the model
 

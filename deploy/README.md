@@ -66,7 +66,12 @@ separated by spaces. Restart the service after editing it. For example:
 IOT_ROBOT_ARGS=gizmo_mode:=fixed                      # gizmo motors not driven (default: can)
 IOT_ROBOT_ARGS=camera:=false web:=false
 IOT_ROBOT_ARGS=motors:=/home/pi/motors.yaml           # another motor file, absolute path
+IOT_ROBOT_ARGS=remote_person:=true                    # person following runs on the laptop
 ```
+
+`remote_person:=true` goes with `ROS_STATIC_PEERS` when the laptop is on another network
+and reaches the robot through Tailscale; see
+[person following on the laptop](../README.md#person-following-on-the-laptop).
 
 `pixi run -e robot ros2 launch iot_robot_bringup robot.launch.py --show-args` lists the
 arguments. `ros2 launch` silently ignores arguments it does not know, so a misspelt one
