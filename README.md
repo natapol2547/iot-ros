@@ -371,7 +371,9 @@ as JPEG and sends back velocity and gizmo commands.
 1. On the robot, set `IOT_ROBOT_ARGS=remote_person:=true` in `/etc/default/iot-robot` and
    restart the service. Person mode on the web page then waits for the laptop instead of
    starting the follower on the Pi.
-2. On the laptop: `pixi run follow-person-remote`.
+2. On the laptop: `pixi run follow-person-remote`. Its `ROS_DOMAIN_ID` must match the
+   robot's (`/etc/default/iot-robot`, 0 by default); a laptop on another domain leaves the
+   page at "Waiting for the person follower on the laptop".
 3. Choose Person on the web page. Raise both hands for 2 s to enroll.
 
 The laptop nodes run only while the web page is in person mode. The page publishes its
