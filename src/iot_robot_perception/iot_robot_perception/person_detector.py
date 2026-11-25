@@ -106,6 +106,12 @@ class PersonDetector(Node):
         # Detect only while the web controller is in this mode (follow_gate.py). Empty:
         # always, as when the web controller starts this node itself
         follow_mode = self.declare_parameter("follow_mode", "").value
+        # The JPEG debug image goes back to the robot over the same link as the camera.
+        # Every frame at the default quality of 95 was 79 KB at 24 Hz, 15 Mbit/s, twice
+        # what a Tailscale relay carried; the web page shows at most 15 frames a second
+        self.debug_period = 1.0 / self.declare_parameter("debug_max_rate", 10.0).value
+        self.debug_quality = self.declare_parameter("debug_jpeg_quality", 60).value
+        self.debug_last = -math.inf  # image time (s) of the latest debug image
 
         # Shoulder-to-hip length. It barely changes when the person turns sideways,
         # unlike shoulder width, and stays in view when the legs are cut off up close
@@ -329,11 +335,14 @@ class PersonDetector(Node):
 
         self.status_pub.publish(String(data=self.status(target, stamp)))
 
-        if self.debug_pub.get_subscription_count() > 0:
+        if self.debug_pub.get_subscription_count() > 0 and (
+                not self.compressed or stamp - self.debug_last >= self.debug_period):
+            self.debug_last = stamp
             self.draw_debug(frame, boxes, scores, people,
                             similarities, target, distance, stamp)
             if self.compressed:
-                debug_msg = self.bridge.cv2_to_compressed_imgmsg(frame, dst_format="jpg")
+                debug_msg = CompressedImage(format="jpeg", data=cv2.imencode(
+                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, self.debug_quality])[1].tobytes())
             else:
                 debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding="bgr8")
             debug_msg.header = msg.header

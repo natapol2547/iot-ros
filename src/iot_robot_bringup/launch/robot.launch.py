@@ -242,6 +242,11 @@ def launch_setup(context):
         executable="ros2_control_node",
         output="both",
         parameters=[controllers, {"use_sim_time": False}],
+        # cubemars_hardware logs "Position has reached maximum possible value" at INFO for
+        # every status frame of a wheel past 3200 degrees, about 9 turns: 540 lines a
+        # second, which kept the launch process and journald on a core of their own. Its
+        # faults are errors and warnings, which still show
+        ros_arguments=["--log-level", "CubeMarsSystemHardware:=warn"],
     )
 
     actions += [
