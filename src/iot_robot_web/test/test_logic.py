@@ -5,7 +5,21 @@ import pytest
 from iot_robot_web.logic import (
     AUTO, FASTEST_BLINK, GREEN, NO_DATA, RED, SLOWEST_BLINK, YELLOW, AdaptiveQuality,
     DriverLock, EchoFilter, RateMeter, braking_distance, choose_quality, classify_range,
-    guard_command, host_allowed, scale_command, video_profile)
+    clock_warning, guard_command, host_allowed, scale_command, video_profile)
+
+
+class TestClockWarning:
+    def test_network_delay_is_not_reported(self):
+        assert clock_warning(0.07, 0.25) is None
+        assert clock_warning(-0.2, 0.25) is None
+        assert clock_warning(None, 0.25) is None
+
+    def test_clock_behind_means_commands_are_dropped(self):
+        assert "1.5 s behind" in clock_warning(1.52, 0.25)
+        assert "ignores its commands" in clock_warning(1.52, 0.25)
+
+    def test_clock_ahead_means_late_stop(self):
+        assert "2.0 s ahead" in clock_warning(-2.0, 0.25)
 
 
 class TestDriverLock:

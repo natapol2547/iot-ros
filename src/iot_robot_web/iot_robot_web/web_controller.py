@@ -40,6 +40,7 @@ from rclpy.parameter import Parameter
 from rclpy.qos import (
     DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
 from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
 from sensor_msgs.msg import BatteryState, CompressedImage, Image, Range
 from std_msgs.msg import Bool, Float64MultiArray, String
 from std_srvs.srv import Trigger
@@ -47,7 +48,7 @@ from std_srvs.srv import Trigger
 from iot_robot_web.follow_process import FollowProcess
 from iot_robot_web.logic import (
     AUTO, OFF, VIDEO_QUALITIES, AdaptiveQuality, DriverLock, EchoFilter, RateMeter,
-    braking_distance, choose_quality, clamp, classify_range, finite_or_zero, guard_command,
+    braking_distance, choose_quality, clamp, clock_warning, classify_range, finite_or_zero, guard_command,
     host_allowed, scale_command, video_profile)
 
 SIDES = ("left", "right")
@@ -61,6 +62,10 @@ ESTOP_HEARTBEAT = 1.0
 MODE_HEARTBEAT = 0.25
 # A follower that published a command this recently (s) is driving
 FOLLOWER_ACTIVE = 1.0
+# diff_drive_controller drops commands stamped more than cmd_vel_timeout (0.5 s) ago, and
+# keeps obeying ones stamped in the future after their sender has stopped. A follower on
+# another computer whose stamps are off by more than this (s) is reported
+CLOCK_TOLERANCE = 0.25
 # Width (px), JPEG quality and frame rate cap of each video quality, unless configured
 VIDEO_DEFAULTS = {"high": (640, 70, 15.0), "medium": (480, 60, 10.0), "low": (320, 50, 8.0)}
 # Only the newest camera frame matters. A deeper queue makes a busy node work through
@@ -217,6 +222,7 @@ class RobotBridge(Node):
         self.person_status = (None, never)
         self.follower_ready = False
         self.follower_heard = never  # monotonic time of the latest follower command
+        self.follower_skew = 0.0  # age (s) of its stamp when it arrived, network delay included
         self.detector_ready = False
         self.streaming = False
         self.image_topic = None  # the topic the web side wants, None for no video
@@ -300,8 +306,10 @@ class RobotBridge(Node):
             self.person_status = (msg.data, time.monotonic())
 
     def on_follower_command(self, msg):
+        skew = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds * 1e-9
         with self.lock:
             self.follower_heard = time.monotonic()
+            self.follower_skew = skew
 
     def on_mode_timer(self):
         with self.lock:
@@ -573,6 +581,7 @@ class RobotBridge(Node):
                 "video_age": number(now - self.image_time, 2),
                 "follower_ready": self.follower_ready,
                 "follower_active": now - self.follower_heard < FOLLOWER_ACTIVE,
+                "follower_skew": number(self.follower_skew),
                 "detector_ready": self.detector_ready,
             }
 
@@ -1282,7 +1291,9 @@ class WebServer:
     def follow_status(self, snapshot):
         if self.mode == PERSON and self.bridge.remote_person:
             if snapshot["follower_ready"] and snapshot["detector_ready"]:
-                self.mode_status, self.mode_detail = "running", ""
+                self.mode_status = "running"
+                skew = snapshot["follower_skew"] if snapshot["follower_active"] else None
+                self.mode_detail = clock_warning(skew, CLOCK_TOLERANCE) or ""
             else:
                 self.mode_status = "starting"
                 self.mode_detail = ("Waiting for the person follower on the laptop "
