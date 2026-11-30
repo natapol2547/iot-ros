@@ -4,8 +4,9 @@
          base_class_type="hardware_interface::SystemInterface">
     <description>
       cubemars_hardware/CubeMarsSystemHardware plus stop-on-exit, a fault, silence and
-      stall watchdog that stops every motor of the component, a per-joint direction,
-      position clamping and slew limiting, and zeroing on activation.
+      stall watchdog that stops every motor of the component (a stall first only releases
+      that joint for a moment, if configured), a per-joint direction, position clamping
+      and velocity- and acceleration-limited slew, and zeroing on activation.
     </description>
   </class>
 </library>

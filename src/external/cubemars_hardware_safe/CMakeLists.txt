@@ -33,6 +33,14 @@ install(TARGETS ${PROJECT_NAME}
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  # The slew is header-only and needs no ROS, so the test links nothing else
+  ament_add_gtest(test_slew test/test_slew.cpp)
+  target_include_directories(test_slew PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(test_slew PRIVATE cxx_std_17)
+endif()
+
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(cubemars_hardware hardware_interface pluginlib rclcpp rclcpp_lifecycle)
 ament_package()

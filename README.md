@@ -713,18 +713,21 @@ pixi run -e robot robot          # everything; the web page is on http://<pi>.lo
   (`GizmoSystem`) are two `ros2_control` hardware components that stop independently. The
   wrapper stops a component's motors (zero speed for 300 ms, then release) when it is
   deactivated or shut down, when one of its motors reports a fault or sends no status for
-  100 ms, and when a gizmo motor stalls. `robot.launch.py` sends the same stop if
-  `ros2_control_node` exits for any reason, and the systemd service runs `cubemars_tool stop`
-  after every stop. After a fault, a silent motor or the hardware E-stop, the stop is latched
-  until the robot is restarted. The motors' own CAN timeout must also be set in R-Link; it is
-  the only stop if the Pi or the CAN link dies. `send_can_status` must be enabled there too,
+  100 ms, and when a gizmo motor keeps stalling (a stalled gizmo joint first only goes limp
+  for a second and then moves back to its commanded aim from wherever it was left, up to 3
+  times a minute). `robot.launch.py` sends the same stop if `ros2_control_node` exits for
+  any reason, and the systemd service runs `cubemars_tool stop` after every stop. After a
+  fault, a silent motor, repeated stalls or the hardware E-stop, the stop is latched until
+  the robot is restarted. The motors' own CAN timeout must also be set in R-Link; it is the
+  only stop if the Pi or the CAN link dies. `send_can_status` must be enabled there too,
   and servo-mode speed is in electrical RPM, so `pole_pairs` needs checking.
 - **Gizmo:** `gizmo_controller` holds the yaw and pitch at the commanded position, clamped to
-  the URDF limits and at most 1 rad/s. The motors forget their position at power-off, so each
-  start of the robot software takes the gizmo's pose at that moment as yaw 0 and pitch 0
-  (camera straight ahead and level). Put the gizmo there before every start, including the
-  restart after the hardware E-stop ([docs/checklist.md](docs/checklist.md)).
-  `gizmo_mode` is `can` (the default) or `fixed`, which leaves the gizmo motors undriven.
+  the URDF limits and moved at most at 0.6 rad/s and 3 rad/s². The motors forget their
+  position at power-off, so each start of the robot software takes the gizmo's pose at that
+  moment as yaw 0 and pitch 0 (camera straight ahead and level). Put the gizmo there before
+  every start, including the restart after the hardware E-stop
+  ([docs/checklist.md](docs/checklist.md)). `gizmo_mode` is `can` (the default) or `fixed`,
+  which leaves the gizmo motors undriven.
 - **IMU:** `lsm9ds1_node` reads the LSM9DS1 on the Pi's I2C bus 1 and publishes
   `/imu/data_raw` and `/imu/mag`; `imu_filter_madgwick` adds the orientation on `/imu/data`.
   `robot.launch.py` starts both (`imu:=false` leaves them out); a missing sensor only logs a
