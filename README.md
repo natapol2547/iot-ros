@@ -383,7 +383,9 @@ so closing the page, stopping the service or losing the link stops the follower,
 `twist_mux` then lets the robot brake. While the detector is unsubscribed, the Pi does not
 encode JPEG at all.
 
-**Network.** Discovery uses multicast, so on the same Wi-Fi nothing else is needed. On
+**Network.** Discovery uses multicast, so on the same Wi-Fi nothing else is needed, unless
+the Wi-Fi keeps its clients apart, as campus networks often do (`tailscale status` then
+shows `relay` even with both computers on the same network). In that case, or on
 different networks, connect both computers to Tailscale and give each the other's Tailscale
 address, since Tailscale carries no multicast:
 
@@ -394,6 +396,14 @@ ROS_STATIC_PEERS=<laptop's Tailscale address>
 ROS_STATIC_PEERS=<robot's Tailscale address> pixi run follow-person-remote
 ```
 
+- **The robot's nodes must start after Tailscale is up.** Fast DDS announces only the
+  addresses a node had when it started, so the laptop cannot reach a node that started
+  before `tailscale0` had its address. The laptop then sees only some of the robot's nodes
+  (`ros2 node list` lacks `robot_state_publisher`), and the detector logs
+  `TF lookup failed: "base_link" ... does not exist`. With `ROS_STATIC_PEERS` set, the
+  service waits up to 60 s for Tailscale at boot; if Tailscale took longer,
+  `sudo systemctl restart iot-robot` fixes it. A service installed before this wait was
+  added needs `sudo deploy/install.sh` again.
 - When the networks block a direct path, Tailscale relays the traffic (`tailscale status`
   shows `relay`). Measured through a relay: about 8 Mbit/s and 65 ms each way. The camera
   at 640 x 480, JPEG quality 80 (`camera.yaml`), is 55 KB a frame, about 7 Mbit/s at 16 Hz,

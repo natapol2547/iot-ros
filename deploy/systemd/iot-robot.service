@@ -23,6 +23,14 @@ WorkingDirectory=@REPO@
 # Default for the motor stop below; /etc/default/iot-robot overrides it
 Environment=IOT_CAN_INTERFACE=can0
 EnvironmentFile=-/etc/default/iot-robot
+# Fast DDS reads the network addresses once, as each node starts, and announces only
+# those. A node that starts before tailscale0 has its address never announces it, so a
+# laptop that reaches the robot only through Tailscale (ROS_STATIC_PEERS) never
+# discovers it: the nodes that start first, robot_state_publisher and
+# ros2_control_node among them, go missing and the laptop has no TF. With
+# ROS_STATIC_PEERS set, wait up to 60 s for Tailscale, then start anyway. $$ passes a
+# literal $ to the shell.
+ExecStartPre=/bin/sh -c '[ -z "$$ROS_STATIC_PEERS" ] || tailscale wait --timeout=60s || true'
 # --frozen installs exactly what pixi.lock says without re-solving, so a boot never
 # waits on the network or silently changes package versions.
 # $IOT_ROBOT_ARGS is split at whitespace into separate launch arguments.
