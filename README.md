@@ -1,5 +1,7 @@
 # iot_robot
 
+Mambo is Goo Goo Ga Ga
+
 A differential-drive robot with a pan/tilt camera, built on ROS 2 Jazzy and simulated in MuJoCo.
 The goal is vision-based following: first a yellow ball, then a specific person recognised by
 appearance, with distance estimated from a single camera.
