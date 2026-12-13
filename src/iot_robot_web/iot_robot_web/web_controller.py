@@ -40,14 +40,15 @@ from rclpy.parameter import Parameter
 from rclpy.qos import (
     DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
 from rclpy.signals import SignalHandlerOptions
-from sensor_msgs.msg import BatteryState, Image, Range
+from rclpy.time import Time
+from sensor_msgs.msg import BatteryState, CompressedImage, Image, Range
 from std_msgs.msg import Bool, Float64MultiArray, String
 from std_srvs.srv import Trigger
 
 from iot_robot_web.follow_process import FollowProcess
 from iot_robot_web.logic import (
     AUTO, OFF, VIDEO_QUALITIES, AdaptiveQuality, DriverLock, EchoFilter, RateMeter,
-    braking_distance, choose_quality, clamp, classify_range, finite_or_zero, guard_command,
+    braking_distance, choose_quality, clamp, clock_warning, classify_range, finite_or_zero, guard_command,
     host_allowed, scale_command, video_profile)
 
 SIDES = ("left", "right")
@@ -56,6 +57,15 @@ MODES = (DRIVE, BALL, PERSON)
 NOT_YOUR_TURN = "Someone else is driving. Wait until they let go."
 # An engaged E-stop is repeated this often (s) so a restarted twist_mux locks again
 ESTOP_HEARTBEAT = 1.0
+# The mode is published this often (s). A follower on another computer runs only while
+# it keeps hearing its mode (iot_robot_perception/follow_gate.py, 1 s timeout)
+MODE_HEARTBEAT = 0.25
+# A follower that published a command this recently (s) is driving
+FOLLOWER_ACTIVE = 1.0
+# diff_drive_controller drops commands stamped more than cmd_vel_timeout (0.5 s) ago, and
+# keeps obeying ones stamped in the future after their sender has stopped. A follower on
+# another computer whose stamps are off by more than this (s) is reported
+CLOCK_TOLERANCE = 0.25
 # Width (px), JPEG quality and frame rate cap of each video quality, unless configured
 VIDEO_DEFAULTS = {"high": (640, 70, 15.0), "medium": (480, 60, 10.0), "low": (320, 50, 8.0)}
 # Only the newest camera frame matters. A deeper queue makes a busy node work through
@@ -177,12 +187,18 @@ class RobotBridge(Node):
             BALL: self.declare_parameter("ball_launch", "ball_follow.launch.py").value,
             PERSON: self.declare_parameter("person_launch", "person_follow.launch.py").value,
         }
+        # The person follower runs on another computer (`pixi run follow-person-remote`
+        # on the laptop): person mode waits for it instead of starting the launch here
+        self.remote_person = self.declare_parameter("remote_person", False).value
         # The video shows what the current mode is looking at
         self.image_topics = {
             DRIVE: self.declare_parameter("camera_topic", "/camera/image_raw").value,
             BALL: self.declare_parameter("ball_image_topic", "/ball/debug_image").value,
             PERSON: self.declare_parameter("person_image_topic", "/person/debug_image").value,
         }
+        if self.remote_person:
+            # A remote detector sends its debug image as JPEG, which fits through Wi-Fi
+            self.image_topics[PERSON] += "/compressed"
 
         self.lock = threading.Lock()
         self.driver_lock = DriverLock(self.driver_timeout)
@@ -205,6 +221,8 @@ class RobotBridge(Node):
         self.battery = (None, never)
         self.person_status = (None, never)
         self.follower_ready = False
+        self.follower_heard = never  # monotonic time of the latest follower command
+        self.follower_skew = 0.0  # age (s) of its stamp when it arrived, network delay included
         self.detector_ready = False
         self.streaming = False
         self.image_topic = None  # the topic the web side wants, None for no video
@@ -219,6 +237,7 @@ class RobotBridge(Node):
         self.estop_pub = self.create_publisher(Bool, "/e_stop", 10)
         self.gizmo_pub = self.create_publisher(
             Float64MultiArray, "/gizmo_controller/commands", 10)
+        self.mode_pub = self.create_publisher(String, "/follow/mode", 1)
 
         for side in SIDES:
             self.create_subscription(
@@ -231,6 +250,8 @@ class RobotBridge(Node):
         self.create_subscription(
             String, "/person/status", self.on_person_status, 10)
         self.create_subscription(Bool, "/e_stop", self.on_estop, 10)
+        self.create_subscription(
+            TwistStamped, "/cmd_vel/follower", self.on_follower_command, 10)
         self.enroll_client = self.create_client(
             Trigger, "/person_detector/enroll")
         self.forget_client = self.create_client(
@@ -243,6 +264,7 @@ class RobotBridge(Node):
                           self.on_drive_timer, clock=steady)
         self.create_timer(ESTOP_HEARTBEAT, self.on_estop_timer, clock=steady)
         self.create_timer(0.5, self.on_graph_timer, clock=steady)
+        self.create_timer(MODE_HEARTBEAT, self.on_mode_timer, clock=steady)
         self.image_guard = self.create_guard_condition(
             self.update_image_subscription)
 
@@ -283,6 +305,16 @@ class RobotBridge(Node):
         with self.lock:
             self.person_status = (msg.data, time.monotonic())
 
+    def on_follower_command(self, msg):
+        skew = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds * 1e-9
+        with self.lock:
+            self.follower_heard = time.monotonic()
+            self.follower_skew = skew
+
+    def on_mode_timer(self):
+        with self.lock:
+            self.publish_mode()
+
     def on_estop(self, msg):
         engaged = bool(msg.data)
         with self.lock:
@@ -318,8 +350,9 @@ class RobotBridge(Node):
         # Subscribe only while someone watches: the follow nodes skip drawing their
         # debug images when nobody subscribes, and the Pi saves the bandwidth
         if topic and self.image_sub is None:
+            kind = CompressedImage if topic.endswith("/compressed") else Image
             self.image_sub = self.create_subscription(
-                Image, topic, self.on_image, LATEST_FRAME)
+                kind, topic, self.on_image, LATEST_FRAME)
 
     def on_drive_timer(self):
         now = time.monotonic()
@@ -375,6 +408,9 @@ class RobotBridge(Node):
         msg.twist.linear.x = float(linear)
         msg.twist.angular.z = float(angular)
         self.cmd_pub.publish(msg)
+
+    def publish_mode(self):
+        self.mode_pub.publish(String(data=self.mode))
 
     def publish_estop(self):
         self.estop_known = True
@@ -467,6 +503,7 @@ class RobotBridge(Node):
     def set_mode(self, mode):
         with self.lock:
             self.mode = mode
+            self.publish_mode()
             self.image_topic = self.wanted_image_topic()
             self.image = None
             if mode == DRIVE:
@@ -543,6 +580,8 @@ class RobotBridge(Node):
                 "gizmo": {"yaw": number(self.gizmo[0]), "pitch": number(self.gizmo[1])},
                 "video_age": number(now - self.image_time, 2),
                 "follower_ready": self.follower_ready,
+                "follower_active": now - self.follower_heard < FOLLOWER_ACTIVE,
+                "follower_skew": number(self.follower_skew),
                 "detector_ready": self.detector_ready,
             }
 
@@ -766,8 +805,12 @@ class FrameHub:
         decoded = self.decoded
         if decoded is None or decoded[0] != (generation, seq):
             try:
-                frame = self.cv_bridge.imgmsg_to_cv2(
-                    msg, desired_encoding="bgr8")
+                if isinstance(msg, CompressedImage):
+                    frame = self.cv_bridge.compressed_imgmsg_to_cv2(
+                        msg, desired_encoding="bgr8")
+                else:
+                    frame = self.cv_bridge.imgmsg_to_cv2(
+                        msg, desired_encoding="bgr8")
             except Exception as error:  # noqa: BLE001 - any bad frame just gets skipped
                 if not self.warned:
                     self.bridge.get_logger().warning(
@@ -1218,10 +1261,11 @@ class WebServer:
             holder = snapshot.pop("holder")
             status, detail = self.follow_status(snapshot)
             # A follower this page did not start (launched from a terminal, or left over
-            # from a crash) also drives the robot. The grace period lets one this page just
-            # stopped leave the ROS graph first
+            # from a crash) also drives the robot. Commands, not publishers, count: a remote
+            # follower stays connected in drive mode but sends nothing. The grace period
+            # lets one this page just stopped finish first
             external = self.mode == DRIVE and self.follow is None \
-                and snapshot["follower_ready"] and time.monotonic() - self.mode_since > 3.0
+                and snapshot["follower_active"] and time.monotonic() - self.mode_since > 3.0
             shared = {
                 "type": "state",
                 "mode": self.mode,
@@ -1245,6 +1289,16 @@ class WebServer:
     # Modes --------------------------------------------------------------------------
 
     def follow_status(self, snapshot):
+        if self.mode == PERSON and self.bridge.remote_person:
+            if snapshot["follower_ready"] and snapshot["detector_ready"]:
+                self.mode_status = "running"
+                skew = snapshot["follower_skew"] if snapshot["follower_active"] else None
+                self.mode_detail = clock_warning(skew, CLOCK_TOLERANCE) or ""
+            else:
+                self.mode_status = "starting"
+                self.mode_detail = ("Waiting for the person follower on the laptop "
+                                    "(pixi run follow-person-remote)")
+            return self.mode_status, self.mode_detail
         follow = self.follow
         if self.mode == DRIVE or self.mode_status in ("stopping", "failed") \
                 or follow is None or follow.process is None:
@@ -1277,6 +1331,10 @@ class WebServer:
             self.mode_detail = ""
             if mode == DRIVE:
                 self.mode_status = "ready"
+                return
+            if mode == PERSON and self.bridge.remote_person:
+                # The remote follower starts on the mode message; follow_status tracks it
+                self.mode_status = "starting"
                 return
             use_sim_time = self.bridge.get_parameter("use_sim_time").value
             argv = [shutil.which("ros2") or "ros2", "launch", self.bridge.launch_package,

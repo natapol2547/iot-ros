@@ -6,8 +6,11 @@
     <description>
         Safety layer for the upstream cubemars_hardware ros2_control plugin: stops every
         motor of the component whenever the component stops or a motor reports a fault,
-        goes silent or stalls; adds a per-joint direction, clamps and slew-limits position
-        commands to the URDF limits and can zero single-encoder motors on activation.
+        goes silent or stalls; if configured (stall_recoveries), a stalled joint is first
+        only released for a moment and then driven again from where it was left, and only
+        a joint that keeps stalling stops the component; adds a per-joint direction,
+        clamps position commands to the URDF limits and slews them at a velocity and
+        acceleration limit, and can zero single-encoder motors on activation.
     </description>
     <maintainer email="contact@findmy3d.com">tawan</maintainer>
     <license>Apache-2.0</license>
@@ -21,6 +24,8 @@
     <depend>rclcpp</depend>
     <depend>rclcpp_lifecycle</depend>
     <depend>urdf</depend>
+
+    <test_depend>ament_cmake_gtest</test_depend>
 
     <export>
         <build_type>ament_cmake</build_type>

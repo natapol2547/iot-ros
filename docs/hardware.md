@@ -411,20 +411,38 @@ from `target_follower` or the web page's camera aim.
   `Configured and activated gizmo_controller`) the motors are released, so the pitch can
   sag for a moment. From then on the gizmo holds its position.
 - **Clamp and slew.** The plugin clamps every position command to the URDF limits and
-  moves the target at no more than the URDF velocity limit (1 rad/s), starting from the
-  measured position. At start it logs, for example,
-  `gizmo_pitch_joint: position commands clamped to [-0.785, 0.000] rad, at most 1.000 rad/s`.
+  moves the target at no more than the URDF velocity limit (0.6 rad/s) and
+  `max_acceleration` (3.0 rad/s², in `iot_robot.urdf.xacro`), starting from the measured
+  position. The motor's position loop runs at full speed and acceleration, so the
+  acceleration limit is what keeps a start, a stop or a reversal of the target from
+  happening within one 20 ms cycle: the target reaches 0.6 rad/s in 0.2 s, brakes into
+  the goal, and takes 0.4 s to reverse from full speed. A goal that jumps closer than the
+  braking distance is overshot a little and the target comes back. At start the plugin
+  logs, for example,
+  `gizmo_pitch_joint: position commands clamped to [-0.785, 0.000] rad, at most 0.600 rad/s and 3.000 rad/s^2`.
   In real mode the controller manager's own joint limiter is switched off for the gizmo
   joints (`<limits enable="false"/>` in `iot_robot.urdf.xacro`): its position check would
   deactivate `gizmo_controller` whenever the pitch, zeroed at its upper limit, overshot 0
   by half a degree. To slow the gizmo down, lower `velocity` on the gizmo joints in
   `src/iot_robot_description/urdf/robot.urdf.xacro`; that applies to the real robot, the
-  mock and the simulation.
+  mock and the simulation. `max_acceleration` applies to the real motors only.
 - **Stall guard.** When a gizmo motor pushes with more than `stall_effort` (1.0 Nm) for
-  `stall_time_ms` (500 ms), the plugin stops the gizmo: it is blocked, or pressing
-  against a hard stop because its zero was set in the wrong pose. Both values are in
-  `src/iot_robot_bringup/urdf/iot_robot.urdf.xacro` and are starting values; tune them
-  on the robot ([todo.md](todo.md#tuning)). The wheels have no stall guard.
+  `stall_time_ms` (500 ms), the joint counts as stalled. Up to `stall_recoveries` (3)
+  stalls within any 60 s only that joint is affected: it gets zero speed for 300 ms and is
+  released until `stall_release_ms` (1000 ms) after the stall. Its target then restarts
+  from wherever the joint was left, so the motor gets no jump, and it follows its commands
+  again: the slew takes it back to the position it was commanded to before the stall. The
+  other gizmo joint, `gizmo_controller` and `/joint_states` (so the camera TF) keep
+  running, and the plugin logs a `WARN` (`... has pushed with ... Stall 1 of 3 allowed
+  per minute: releasing it for 1000 ms ...`) and, when the joint is driven again, an
+  `INFO` (`... recovered from the stall: it resumes from 12.3 deg, where it was left, and
+  follows its position commands again`). A gizmo that was knocked recovers this way. One
+  that is still held when it is driven again stalls again, and that stall counts too. A
+  fourth stall within the 60 s stops the gizmo like a fault: the joint is blocked, or
+  pressing against a hard stop because its zero was set in the wrong pose. All four
+  values are in `src/iot_robot_bringup/urdf/iot_robot.urdf.xacro` and are starting
+  values; tune them on the robot ([todo.md](todo.md#tuning)). The wheels have no stall
+  guard.
 - **`gizmo_mode:=fixed`** leaves the gizmo motors (CAN IDs 10 and 11) out of
   `ros2_control`: nothing commands, zeroes or checks them, and `stm32_bridge` publishes
   both gizmo joints at 0. The CAN pre-flight check and the launch's own stop then cover
@@ -445,7 +463,8 @@ freely and a stopped gizmo goes limp.
 | Web E-stop | `twist_mux` blocks every velocity input; the wheels stop within 0.5 s. The gizmo is not stopped: a running follower keeps aiming it, and the page refuses camera aim until the E-stop is released |
 | Ctrl-C or `systemctl stop` | The plugin stops both components. `robot.launch.py` sends the same stop to every motor in use once `ros2_control_node` has exited |
 | A wheel motor reports a fault or sends no status for 100 ms | `WheelSystem` stops both wheels and logs a `FATAL` message naming the motor. `diff_drive_controller` and `joint_state_broadcaster` go inactive, so odometry and `/joint_states` stop. The gizmo keeps working |
-| A gizmo motor reports a fault, sends no status for 100 ms, or stalls | `GizmoSystem` stops both gizmo motors. `gizmo_controller` and `joint_state_broadcaster` go inactive. The wheels keep driving and odometry continues, after a pause of about 300 ms while the gizmo stop runs |
+| A gizmo joint stalls, up to 3 times within 60 s | That joint alone gets zero speed for 300 ms and is released until 1000 ms after the stall. It then moves from wherever it was left back to its commanded position. `GizmoSystem`, `gizmo_controller` and `/joint_states` stay active |
+| A gizmo motor reports a fault, sends no status for 100 ms, or stalls a 4th time within 60 s | `GizmoSystem` stops both gizmo motors. `gizmo_controller` and `joint_state_broadcaster` go inactive. The wheels keep driving and odometry continues, after a pause of about 300 ms while the gizmo stop runs |
 | Hardware E-stop S1 | All four drives lose power; both components stop with `No status frames from the motor on ...` |
 | A controller is deactivated while its component stays active | That controller's motors get the stop (`No controller commands ... any more`) |
 | A motor cannot be activated at start (silent, fault, zero failed) | `ros2_control_node` exits, `robot.launch.py` stops all motors and exits; the service retries after 5 s |
@@ -458,10 +477,12 @@ that adds the stops, the fault check, the status watchdog, the per-joint directi
 gizmo clamp, zeroing and stall guard. It sends no command frames unless its component is
 active. Its parameters are in `src/iot_robot_bringup/urdf/iot_robot.urdf.xacro`:
 `status_timeout_ms` (100) and `brake_time_ms` (300) for both components, and
-`stall_effort`, `stall_time_ms` for the gizmo joints. Keep `status_timeout_ms` above two
-status periods of the motors.
+`max_acceleration`, `stall_effort`, `stall_time_ms`, `stall_release_ms` and
+`stall_recoveries` for the gizmo joints. Keep `status_timeout_ms` above two status
+periods of the motors, and `stall_release_ms` above `brake_time_ms`.
 
-**After a fault, a silent motor, a stall or the hardware E-stop the stop is latched.**
+**After a fault, a silent motor, repeated stalls or the hardware E-stop the stop is
+latched.** A stall the joint recovers from is not.
 The component logs `The motors of <component> were stopped after an error. They stay
 stopped until the robot is restarted.` The launch keeps running, so the service does not
 restart by itself. Fix the cause, put the gizmo at its zero pose, then restart: Ctrl-C
@@ -565,6 +586,19 @@ accepts (`PluginValidationError`), and these tests do not need them. The vcan
 tests are skipped unless `IOT_TEST_CAN_INTERFACE` is set; they need the `vcan` kernel
 module, which most desktop kernels load on demand.
 
+The plugin's position slew (`slew.hpp`) has its own unit tests, a gtest that needs no CAN
+bus. It checks the velocity and acceleration limits step by step over random goals and
+periods, which the end-to-end tests can only check roughly from the frames' reception
+times. The build compiles it (`BUILD_TESTING` is on by default), `colcon test` runs it,
+and `colcon test-result` prints each failure:
+
+```bash
+pixi run -e robot build
+pixi run -e robot colcon test --packages-select cubemars_hardware_safe \
+  --event-handlers console_direct+
+pixi run -e robot colcon test-result --test-result-base build/cubemars_hardware_safe --verbose
+```
+
 `fake_cubemars` also runs the whole robot without motors (`sudo` for the vcan
 interface; it refuses to run on a real CAN interface):
 
@@ -594,7 +628,8 @@ motor, a stall and a failed zero; `--help` lists them all.
 | Launch exits: `Motor fault: ...` | The motor reports a fault (voltage, temperature, stall) | Fix the cause, power-cycle the motor |
 | `Cannot activate GizmoSystem: no status frames from the motor on ...` or `... reports fault ...` | A motor went silent or faulted between the pre-flight check and the start | As for the two rows above. The service retries after 5 s and zeroes the gizmo again: put it at its zero pose |
 | `Could not zero gizmo_... (CAN ID n): it reads ... deg ... after the set-origin command` | The motor ignored the set-origin command: not servo-mode firmware, or another program commanding it | Check the mode in the Upper Computer; stop other programs (`cubemars_tool` jogs) |
-| `... has pushed with ... Nm (stall_effort ...)` and the gizmo goes limp | The gizmo is blocked, was forced by hand, or was zeroed in the wrong pose and is pressing against a hard stop | Free it, put it at its zero pose, restart. If it trips during normal moves, raise `stall_effort` ([The gizmo](#the-gizmo)) |
+| `WARN` `... has pushed with ... Nm (stall_effort ...) ... Stall n of 3 allowed per minute` and one gizmo joint goes limp for a second | The joint was knocked, held by hand, or briefly blocked; after `stall_release_ms` it moves back to its commanded position by itself | Nothing, if it is rare. The log line gives the effort, the position, the target, the command and the velocity at the stall. If it happens during normal moves, lower `max_acceleration` or `velocity`, or raise `stall_effort` ([The gizmo](#the-gizmo)) |
+| `FATAL` `... has pushed with ... Nm (stall_effort ...) ... This is stall 4 within 60 s` and the gizmo goes limp | The gizmo is blocked, or was zeroed in the wrong pose and keeps pressing against a hard stop | Free it, put it at its zero pose, restart. If it trips during normal moves, see the row above ([The gizmo](#the-gizmo)) |
 | The camera does not look straight ahead and level after **Centre** | The gizmo was not at its zero pose when the software started | Put it there and `sudo systemctl restart iot-robot` ([checklist.md](checklist.md)) |
 | `Motor on ... (CAN ID n) reports fault ...: ... Stopping the motors of WheelSystem.` (or `GizmoSystem`) | A motor reported a fault while running (voltage sag, over-temperature) | Fix the cause, then restart the robot ([Stopping the motors](#stopping-the-motors)) |
 | `No status frames from the motor on ... for ... ms` | The hardware E-stop was pressed, or a motor lost power or its CAN cable | Recover as in [checklist.md](checklist.md#during-use) |

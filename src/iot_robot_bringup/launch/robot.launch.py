@@ -188,7 +188,7 @@ def on_control_node_exit(mock, interface, can_ids):
 def launch_setup(context):
     arg = {name: context.launch_configurations[name] for name in (
         "mock", "camera", "web", "imu", "check_can", "can_interface", "motors",
-        "stm32_port", "gizmo_mode", "start_estopped")}
+        "stm32_port", "gizmo_mode", "start_estopped", "remote_person")}
     mock = is_true(arg["mock"])
     gizmo_mode = arg["gizmo_mode"]
     gizmo_can = gizmo_mode == "can"
@@ -242,6 +242,11 @@ def launch_setup(context):
         executable="ros2_control_node",
         output="both",
         parameters=[controllers, {"use_sim_time": False}],
+        # cubemars_hardware logs "Position has reached maximum possible value" at INFO for
+        # every status frame of a wheel past 3200 degrees, about 9 turns: 540 lines a
+        # second, which kept the launch process and journald on a core of their own. Its
+        # faults are errors and warnings, which still show
+        ros_arguments=["--log-level", "CubeMarsSystemHardware:=warn"],
     )
 
     actions += [
@@ -296,7 +301,8 @@ def launch_setup(context):
             PythonLaunchDescriptionSource(PathJoinSubstitution(
                 [FindPackageShare("iot_robot_web"), "launch", "web.launch.py"])),
             launch_arguments={"use_sim_time": "false",
-                              "start_estopped": arg["start_estopped"]}.items(),
+                              "start_estopped": arg["start_estopped"],
+                              "remote_person": arg["remote_person"]}.items(),
         ))
     return actions
 
@@ -318,6 +324,11 @@ def generate_launch_description():
             "start_estopped", default_value="true",
             description="Start with the web E-stop engaged, so a restart (the recovery "
                         "after a motor fault or the hardware E-stop) never drives by itself"),
+        DeclareLaunchArgument(
+            "remote_person", default_value="false", choices=["true", "false"],
+            description="Person following runs on another computer over the network "
+                        "(pixi run follow-person-remote on the laptop); the web page's "
+                        "person mode waits for it instead of starting it on the Pi"),
         DeclareLaunchArgument(
             "check_can", default_value="true",
             description="Check the CAN link and the status frames of every motor in use "

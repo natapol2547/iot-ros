@@ -11,6 +11,8 @@ from std_msgs.msg import Float64MultiArray
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, ExtrapolationException, TransformException, TransformListener
 
+from iot_robot_perception.follow_gate import FollowGate
+
 
 def clamp(value, low, high):
     return max(low, min(high, value))
@@ -40,6 +42,10 @@ class TargetFollower(Node):
             "search_timeout", 10.0).value
         # A frame that stays put while the robot moves
         self.world_frame = self.declare_parameter("world_frame", "odom").value
+        # Follow only while the web controller is in this mode (follow_gate.py). Empty:
+        # always, as when the web controller starts this node itself
+        self.gate = FollowGate(self, self.declare_parameter("follow_mode", "").value)
+        self.was_active = False
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -79,6 +85,17 @@ class TargetFollower(Node):
         cmd = TwistStamped()
         cmd.header.stamp = self.get_clock().now().to_msg()
         cmd.header.frame_id = "base_link"
+
+        if not self.gate.active:
+            if self.was_active:
+                # One zero so the base stops now rather than at twist_mux's timeout. A
+                # target from before the pause must not be chased or searched for later
+                self.cmd_vel_pub.publish(cmd)
+                self.target = None
+                self.last_seen = None
+            self.was_active = False
+            return
+        self.was_active = True
 
         unseen = (math.inf if self.last_seen is None
                   else (self.get_clock().now() - self.last_seen).nanoseconds * 1e-9)

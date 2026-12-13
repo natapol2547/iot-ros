@@ -58,9 +58,16 @@ MOTOR_IDS = (LEFT, RIGHT, YAW, PITCH)
 ERPM_PER_RAD_S = 14 * 10 * 60.0 / (2.0 * math.pi)
 WHEEL_RADIUS = 0.0754
 WHEEL_SEPARATION = 0.349
-# URDF limits of the gizmo joints
+# URDF limits of the gizmo joints, and max_acceleration in the bringup URDF
 YAW_LIMIT = 0.785398
-GIZMO_VELOCITY = 1.0
+GIZMO_VELOCITY = 0.6
+GIZMO_ACCELERATION = 3.0
+# Gizmo stall guard parameters in the bringup URDF
+STALL_TIME = 0.5
+STALL_RELEASE = 1.0
+STALL_RECOVERIES = 3
+# Longest period the plugin slews over in one cycle (kMaxSlewPeriod)
+MAX_SLEW_PERIOD = 0.05
 
 MOTORS_YAML = """\
 motors:
@@ -88,6 +95,7 @@ class Robot:
         self.executor = SingleThreadedExecutor(context=self.context)
         self.executor.add_node(self.node)
         self.joints = {}
+        self.joint_state_count = 0
         self.node.create_subscription(JointState, "/joint_states", self.on_joints, 10)
         self.cmd_vel = self.node.create_publisher(
             TwistStamped, "/diff_drive_controller/cmd_vel", 10)
@@ -124,6 +132,7 @@ class Robot:
     # ROS helpers -----------------------------------------------------------------
 
     def on_joints(self, msg):
+        self.joint_state_count += 1
         for index, name in enumerate(msg.name):
             self.joints[name] = (
                 msg.position[index] if index < len(msg.position) else math.nan,
@@ -302,18 +311,40 @@ def test_gizmo_is_zeroed_then_clamped_and_slewed_by_the_plugin(start_robot):
     robot.wait(lambda: abs(robot.joint("gizmo_yaw_joint")[0] - YAW_LIMIT) < 0.005, 5.0,
                "yaw did not reach its upper limit")
     elapsed = time.monotonic() - start
-    assert elapsed > 0.9 * YAW_LIMIT / GIZMO_VELOCITY
+    # Trapezoidal profile: 0.2 s up to full speed, about 0.22 s braking (slew.hpp plans the
+    # braking with 90 % of the limit), the rest at full speed
+    assert elapsed > 0.9 * (YAW_LIMIT / GIZMO_VELOCITY + GIZMO_VELOCITY / GIZMO_ACCELERATION)
     robot.spin(0.2)
     # direction -1: the motor turns the other way
     assert robot.motor_position(YAW) == pytest.approx(-45.0, abs=0.05)
 
-    targets = [command.value for command in robot.fake.commands(YAW, MODE_POSITION, start)]
+    # From the last frame before the command, so that the first step from rest counts too
+    frames = robot.fake.commands(YAW, MODE_POSITION)
+    targets = [command.value for command in frames if command.time >= start]
+    targets.insert(0, [command.value for command in frames if command.time < start][-1])
     steps = [b - a for a, b in zip(targets, targets[1:])]
     assert min(targets) == pytest.approx(-45.0, abs=1e-3)
     assert all(step <= 1e-6 for step in steps), "the yaw target moved back"
-    # 1 rad/s over one 20 ms cycle is 1.15 deg; a late cycle may slew up to 50 ms
-    assert max(abs(step) for step in steps) < 2.9
-    assert sum(abs(step) > 0.5 for step in steps) >= 30
+    # 0.6 rad/s over one 20 ms cycle is 0.69 deg; a late cycle may slew up to 50 ms (1.72)
+    full_step = math.degrees(GIZMO_VELOCITY * 0.02)
+    longest_step = math.degrees(GIZMO_VELOCITY * MAX_SLEW_PERIOD)
+    assert max(abs(step) for step in steps) < longest_step + 0.01
+    cruise = sorted(abs(step) for step in steps if abs(step) > 0.5 * full_step)
+    assert len(cruise) >= 30
+    assert cruise[len(cruise) // 2] == pytest.approx(full_step, abs=0.1)
+    # The acceleration limit: the target starts and stops gradually instead of moving a
+    # full step at once. The first step is at most a * dt^2 even for a 50 ms cycle (0.43
+    # deg; 0.07 deg at 20 ms). At 20 ms the first three steps cover 0.41 deg and the last
+    # three 0.19 deg, against 2.06 deg and at least 1.37 deg with the velocity limit alone.
+    # A single 50 ms cycle among them raises the first three to at most 0.98 deg, because
+    # the speed it reaches carries into the next steps, and the last three to at most 0.37
+    # deg, so the 1.2 deg bound holds with one late cycle but not necessarily with two
+    moving = [abs(step) for step in steps if abs(step) > 1e-6]
+    first_step = math.degrees(GIZMO_ACCELERATION * MAX_SLEW_PERIOD ** 2)
+    assert moving[0] < first_step + 0.01, moving[:5]
+    assert sum(moving[:3]) < 1.2, moving[:5]
+    assert sum(moving[-3:]) < 1.2, moving[-5:]
+    assert moving[-1] < first_step + 0.01, moving[-5:]
     pitch_targets = [command.value for command in robot.fake.commands(PITCH, MODE_POSITION)]
     assert max(pitch_targets) <= 1e-3, "pitch was commanded above its upper limit"
 
@@ -325,6 +356,54 @@ def test_gizmo_is_zeroed_then_clamped_and_slewed_by_the_plugin(start_robot):
     assert robot.motor_position(PITCH) == pytest.approx(math.degrees(-0.3), abs=0.1)
     # The jumps above would each make the controller manager's limiter log an error
     assert "out of limits" not in robot.log()
+
+
+def test_a_reversed_gizmo_command_turns_the_target_round_gradually(start_robot):
+    # The per-frame velocity change cannot be checked here: the frames carry no period and
+    # their reception times jitter by milliseconds, which at 20 ms cycles is as large as
+    # the change itself (test_slew.cpp checks it exactly). A reversal at full speed shows
+    # the limit in the positions alone. With the velocity limit alone, the target would
+    # turn round within the one cycle that receives the new command
+    robot = start_robot()
+    robot.wait_for_hardware({"WheelSystem": "active", "GizmoSystem": "active"})
+    robot.spawn(*ALL_CONTROLLERS)
+
+    def yaw_target():
+        frames = robot.fake.commands(YAW, MODE_POSITION)
+        return frames[-1].value if frames else math.nan
+    robot.point_gizmo(0.7, 0.0)
+    # Cruising at full speed, still far from where it would brake for 0.7 rad (36 deg)
+    robot.wait(lambda: yaw_target() > 12.0, 5.0, "yaw did not move towards 0.7 rad")
+    reversed_at = time.monotonic()
+    robot.point_gizmo(-0.5, 0.0)
+    robot.wait(lambda: abs(robot.joint("gizmo_yaw_joint")[0] + 0.5) < 0.005, 6.0,
+               "yaw did not reach -0.5 rad after the reversal")
+    # The joint comes within 0.005 rad a few cycles before the target lands on the command
+    robot.spin(0.2)
+
+    frames = robot.fake.commands(YAW, MODE_POSITION)
+    after = [command for command in frames if command.time >= reversed_at]
+    targets = [[command.value for command in frames if command.time < reversed_at][-1]]
+    targets += [command.value for command in after]
+    peak = targets.index(max(targets))
+    # Braking from 0.6 rad/s at 3 rad/s^2 carries the target on by v^2 / (2 a) = 3.4 deg in
+    # continuous time, and in steps by 3.09 deg at 20 ms and at least 2.58 deg even if
+    # every cycle took 50 ms. Whatever it travelled before the command arrived comes on top
+    assert targets[peak] - targets[0] >= 2.4, targets[:peak + 2]
+    # At the turning point the speed passes through zero: the steps on either side of it
+    # are at most a * dt^2 (0.43 deg for a 50 ms cycle) instead of full steps
+    turn_step = math.degrees(GIZMO_ACCELERATION * MAX_SLEW_PERIOD ** 2)
+    assert targets[peak] - targets[peak - 1] < turn_step + 0.01, targets[peak - 3:peak + 4]
+    assert targets[peak] - targets[peak + 1] < turn_step + 0.01, targets[peak - 3:peak + 4]
+    # Stopping takes v / a = 0.2 s of cycles. The highest frame comes at most two cycles
+    # before that time is up, so it arrives at least 0.1 s after the new command was sent
+    assert after[peak - 1].time - reversed_at >= (
+        GIZMO_VELOCITY / GIZMO_ACCELERATION - 2 * MAX_SLEW_PERIOD - 0.01)
+    # It never jumps on its way back, and ends exactly on the new command
+    steps = [b - a for a, b in zip(targets, targets[1:])]
+    assert max(abs(step) for step in steps) < math.degrees(
+        GIZMO_VELOCITY * MAX_SLEW_PERIOD) + 0.01
+    assert targets[-1] == pytest.approx(math.degrees(-0.5), abs=1e-3)
 
 
 def test_wheels_turn_the_robot_the_right_way(start_robot):
@@ -491,22 +570,137 @@ def test_a_failed_zero_names_the_joint_and_stops_the_gizmo(start_robot):
         assert all(command.value == 0.0 for command in robot.fake.commands(can_id))
 
 
+def stall_recoveries(commands):
+    """Split one motor's command log at each zero-speed run that follows a position command.
+
+    Returns a list of (stop, released, resumed) times: the first zero-speed frame, the first
+    zero-current frame after it, and the next position frame (None if there is none yet).
+    """
+    recoveries = []
+    previous = None
+    for command in commands:
+        stop = (command.mode, command.value) == (MODE_SPEED, 0.0)
+        if stop and previous == MODE_POSITION:
+            recoveries.append([command.time, None, None])
+        elif recoveries and recoveries[-1][2] is None:
+            if command.mode == MODE_CURRENT and recoveries[-1][1] is None:
+                recoveries[-1][1] = command.time
+            elif command.mode == MODE_POSITION:
+                recoveries[-1][2] = command.time
+        previous = command.mode
+    return [tuple(recovery) for recovery in recoveries]
+
+
+def test_a_stalled_gizmo_joint_recovers_and_resumes_from_where_it_was_left(start_robot):
+    def prepare(fake):
+        # Blocked, but without load until the target moves: a load from the start would
+        # stall the joint while it holds position 0, before it gets its command
+        fake.motors[YAW].stuck = True
+    robot = start_robot(prepare=prepare)
+    robot.wait_for_hardware({"WheelSystem": "active", "GizmoSystem": "active"})
+    robot.spawn(*ALL_CONTROLLERS)
+    robot.point_gizmo(0.5, -0.2)
+    robot.wait(lambda: any(command.value > 0.5
+                           for command in robot.fake.commands(YAW, MODE_POSITION)), 5.0,
+               "the yaw target did not move towards its command")
+    with robot.fake.lock:
+        # 1.0 A * 0.127 Nm/A * 10 = 1.27 Nm, above stall_effort 1.0 Nm
+        robot.fake.motors[YAW].load_current_a = 1.0
+    loaded = time.monotonic()
+    robot.wait(lambda: robot.fake.commands(YAW, MODE_SPEED), 5.0,
+               "the stall guard did not trip")
+    stop = robot.fake.commands(YAW, MODE_SPEED)[0].time
+    assert stop - loaded >= STALL_TIME - 0.05
+
+    # Released after the zero-speed phase: moved by hand meanwhile, and free again
+    robot.wait(lambda: robot.fake.commands(YAW, MODE_CURRENT, stop), 2.0,
+               "the stalled yaw was not released")
+    count = robot.joint_state_count
+    with robot.fake.lock:
+        robot.fake.motors[YAW].set_position(10.0)
+        robot.fake.motors[YAW].stuck = False
+        robot.fake.motors[YAW].load_current_a = 0.0
+    robot.wait(lambda: robot.fake.commands(YAW, MODE_POSITION, stop), 3.0,
+               "the stalled yaw was not commanded again")
+    resumed = robot.fake.commands(YAW, MODE_POSITION, stop)[0]
+    # Its target restarts from where it was left, at rest, instead of jumping back to the
+    # target it stalled on: the first frame is at most one step from rest away (a * dt^2,
+    # 0.43 deg for a 50 ms cycle)
+    first_step = math.degrees(GIZMO_ACCELERATION * MAX_SLEW_PERIOD ** 2)
+    assert resumed.value == pytest.approx(10.0, abs=first_step + 0.05)
+    assert STALL_RELEASE - 0.05 <= resumed.time - stop <= STALL_RELEASE + 0.4
+
+    # Meanwhile the yaw only got zero speed, then zero current
+    during = [command for command in robot.fake.commands(YAW, since=stop)
+              if command.time < resumed.time]
+    assert all((command.mode, command.value) in ((MODE_SPEED, 0.0), (MODE_CURRENT, 0.0))
+               for command in during), [str(command) for command in during]
+    braking = [command for command in during if command.mode == MODE_SPEED]
+    releasing = [command for command in during if command.mode == MODE_CURRENT]
+    assert len(braking) >= 5 and braking[-1].time - braking[0].time >= 0.25
+    assert releasing and releasing[0].time > braking[-1].time
+    # The pitch, the controllers and /joint_states (the camera TF) carried on
+    pitch = robot.fake.commands(PITCH, MODE_POSITION, stop)
+    assert len([command for command in pitch if command.time < resumed.time]) >= 25
+    assert robot.joint_state_count - count >= 5
+    assert robot.hardware_states() == {"WheelSystem": "active", "GizmoSystem": "active"}
+    controllers = robot.controller_states()
+    assert all(controllers[name] == "active" for name in ALL_CONTROLLERS), controllers
+
+    # From there it drives back to the command it stalled on, within the slew limits. A
+    # joint held where it was left would stall again, which counts towards the latch
+    robot.wait(lambda: abs(robot.joint("gizmo_yaw_joint")[0] - 0.5) < 0.005, 5.0,
+               "yaw did not reach 0.5 rad after the recovery")
+    back = [command.value for command in robot.fake.commands(YAW, MODE_POSITION, stop)]
+    assert all(b >= a - 1e-6 for a, b in zip(back, back[1:])), "the yaw target moved back"
+    assert max(b - a for a, b in zip(back, back[1:])) < (
+        math.degrees(GIZMO_VELOCITY * MAX_SLEW_PERIOD) + 0.01)
+    assert robot.joint("gizmo_pitch_joint")[0] == pytest.approx(-0.2, abs=0.005)
+    log = robot.log()
+    assert ("gizmo_yaw_joint (CAN ID 10) has pushed with 1.27 Nm (stall_effort 1.00 Nm) for "
+            in log)
+    assert "at 0.0 deg (target " in log
+    assert ("command 28.6 deg, velocity 0.00 rad/s). Stall 1 of 3 allowed per minute: "
+            "releasing it for 1000 ms" in log)
+    assert ("gizmo_yaw_joint (CAN ID 10) recovered from the stall: it resumes from 10.0 deg, "
+            "where it was left, and follows its position commands again" in log)
+    assert "Stopping the motors of GizmoSystem" not in log
+
+
 def test_the_stall_guard_stops_a_blocked_gizmo(start_robot):
+    # A joint that keeps stalling is really blocked (or zeroed in the wrong pose): it
+    # recovers from stall_recoveries stalls within a minute, and the next one stops both
+    # gizmo motors
     def prepare(fake):
         fake.motors[YAW].stuck = True
-        # 1.0 A * 0.127 Nm/A * 10 = 1.27 Nm, above stall_effort 1.0 Nm
         fake.motors[YAW].load_current_a = 1.0
     robot = start_robot(prepare=prepare)
     robot.wait_for_hardware({"WheelSystem": "active", "GizmoSystem": "active"})
     robot.spawn(*ALL_CONTROLLERS)
     robot.point_gizmo(0.5, 0.0)
-    robot.wait(lambda: "has pushed with" in robot.log(), 5.0, "the stall guard did not trip")
-    assert "gizmo_yaw_joint (CAN ID 10) has pushed with 1.27 Nm" in robot.log()
-    first_position = robot.fake.commands(YAW, MODE_POSITION)[0].time
-    assert_stopped(robot, (YAW, PITCH), first_position)
-    stop = robot.fake.commands(YAW, MODE_SPEED)[0].time
-    assert stop - first_position >= 0.45
-    assert robot.hardware_states()["WheelSystem"] == "active"
+    # Each stall takes stall_time to detect and stall_release to recover from: about 5 s
+    robot.wait(lambda: "This is stall 4 within 60 s" in robot.log(), 15.0,
+               "the stall guard did not stop the gizmo on the 4th stall")
+    log = robot.log()
+    assert log.count("gizmo_yaw_joint (CAN ID 10) has pushed with 1.27 Nm") == 4
+    for stall in range(1, STALL_RECOVERIES + 1):
+        assert f"Stall {stall} of 3 allowed per minute" in log
+    assert ("recovers from at most 3 (stall_recoveries): it is blocked or against a hard "
+            "stop" in log)
+    assert log.count("recovered from the stall: it resumes from 0.0 deg") == STALL_RECOVERIES
+
+    last_position = robot.fake.commands(YAW, MODE_POSITION)[-1].time
+    assert_stopped(robot, (YAW, PITCH), last_position)
+    recoveries = stall_recoveries(robot.fake.commands(YAW))
+    assert len(recoveries) == STALL_RECOVERIES + 1, recoveries
+    pushing_since = robot.fake.commands(YAW, MODE_POSITION)[0].time
+    for stop, released, resumed in recoveries[:-1]:
+        assert stop - pushing_since >= STALL_TIME - 0.05
+        assert released - stop >= 0.25
+        assert STALL_RELEASE - 0.05 <= resumed - stop <= STALL_RELEASE + 0.4
+        pushing_since = resumed
+    assert recoveries[-1][0] - pushing_since >= STALL_TIME - 0.05
+    robot.wait_for_hardware({"WheelSystem": "active", "GizmoSystem": "unconfigured"})
 
 
 def test_a_joint_pushed_past_its_limit_keeps_its_controller(start_robot):
@@ -531,7 +725,8 @@ def test_a_joint_pushed_past_its_limit_keeps_its_controller(start_robot):
     assert targets[0] == pytest.approx(5.0, abs=0.2)
     later = [command.value for command in robot.fake.commands(PITCH, MODE_POSITION, start)]
     assert later[-1] == pytest.approx(0.0, abs=1e-3)
-    assert max(abs(b - a) for a, b in zip(later, later[1:])) < 2.9
+    assert max(abs(b - a) for a, b in zip(later, later[1:])) < (
+        math.degrees(GIZMO_VELOCITY * MAX_SLEW_PERIOD) + 0.01)
     assert "out of limits" not in robot.log()
 
 

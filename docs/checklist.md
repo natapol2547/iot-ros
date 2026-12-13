@@ -59,10 +59,12 @@ in the right pose shows in the camera image.
 ## During use
 
 - [ ] **Never move the gizmo by hand while the robot software runs.** It holds its
-      position; forcing it trips the stall guard, and the gizmo stays limp until a
-      restart.
+      position; forcing it trips the stall guard. The forced joint goes limp for about a
+      second and then moves from wherever it was left back to where it was aimed.
+      Holding it there stalls it again, and each such stall counts: the fourth within a
+      minute stops the gizmo, and it stays limp until a restart.
 - [ ] **After S1, a motor fault, or motors that stopped responding** (the wheels no
-      longer drive, the camera aim does nothing, or the gizmo went limp):
+      longer drive, the camera aim does nothing, or the gizmo stays limp):
   1. Stop everything that commands motion: teleop, the follower, the joystick.
   2. Release S1 if it was pressed; wait until all four drive LEDs are blue, then 1-2 s.
   3. Put the gizmo at its zero pose and hold it.

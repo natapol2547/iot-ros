@@ -72,7 +72,7 @@
                 <xacro:property name="zero_on_start" lazy_eval="false"
                     value="${motors_table[joint].get('zero_on_start', False) is True}" />
                 <param name="zero_on_activate">${'true' if zero_on_start else 'false'}</param>
-                <!-- Stall guard: the component stops when the joint pushes harder than
+                <!-- Stall guard: the joint counts as stalled when it pushes harder than
                      stall_effort (Nm, from the motor current) for stall_time_ms, e.g.
                      against a hard stop after being zeroed in the wrong pose. Starting
                      values, well above what the camera load needs and below the motor's
@@ -80,10 +80,30 @@
                      /joint_states while the gizmo moves) -->
                 <param name="stall_effort">1.0</param>
                 <param name="stall_time_ms">500</param>
+                <!-- A stalled joint gets zero speed for brake_time_ms and is then released
+                     until stall_release_ms after the stall. Its target then restarts from
+                     wherever the joint was left, so the motor gets no jump, and it follows
+                     its commands again, which takes it back to the position it stalled on.
+                     The other joint, the controllers and /joint_states (the camera TF)
+                     carry on meanwhile. A gizmo that was knocked recovers from a few stalls
+                     a minute; one still held when it is driven again stalls again, and that
+                     stall counts too. The next one after stall_recoveries within 60 s stops
+                     GizmoSystem as before, because a joint that keeps stalling is really
+                     blocked or was zeroed in the wrong pose -->
+                <param name="stall_release_ms">1000</param>
+                <param name="stall_recoveries">3</param>
+                <!-- Acceleration limit of the position target (rad/s^2). The motor's
+                     position loop runs at full speed and acceleration, so with the velocity
+                     limit alone every start, stop and reversal of the target happens within
+                     one 20 ms cycle and the motor pushes as hard as it can to follow; that
+                     tripped the stall guard while following a person. At 3.0 the target
+                     reaches the URDF velocity limit (0.6 rad/s) in 0.2 s, and a reversal at
+                     full speed takes 0.4 s instead of one cycle -->
+                <param name="max_acceleration">3.0</param>
                 <!-- cubemars_hardware_safe clamps position commands to the URDF limits and
-                     slews them at the URDF velocity limit, so the controller manager's
-                     joint limiter is switched off for this joint. Its position clamp
-                     raises an error, and the controller manager deactivates
+                     slews them at the URDF velocity limit and max_acceleration, so the
+                     controller manager's joint limiter is switched off for this joint. Its
+                     position clamp raises an error, and the controller manager deactivates
                      gizmo_controller, whenever the measured position is more than 0.5 deg
                      outside the limits; a zeroed joint whose zero is at a limit (pitch:
                      upper limit 0) gets there with the slightest overshoot or push. Its
@@ -107,8 +127,9 @@
     <!-- cubemars_hardware wrapped by cubemars_hardware_safe
          (src/external/cubemars_hardware_safe): every motor of a component gets zero speed
          and is released whenever the component stops, and when one of its motors reports
-         a fault, stalls or sends no status for status_timeout_ms (the motors send status
-         at 100-200 Hz). The two components fail independently -->
+         a fault, keeps stalling (see stall_recoveries in gizmo_joint) or sends no status
+         for status_timeout_ms (the motors send status at 100-200 Hz). The two components
+         fail independently -->
     <xacro:macro name="cubemars_hardware">
         <plugin>cubemars_hardware_safe/SafeCubeMarsSystemHardware</plugin>
         <param name="can_interface">$(arg can_interface)</param>

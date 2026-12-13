@@ -214,6 +214,7 @@
     }
     const what = t.mode === "ball" ? "ball" : "person";
     if (t.mode_status === "starting") {
+      if (t.mode_detail) return t.mode_detail;
       return t.mode === "person"
         ? "Starting the person follower. Loading the detection models."
         : "Starting the ball follower";
@@ -222,6 +223,8 @@
       return `The ${what} follower stopped: ${t.mode_detail || "unknown error"}`;
     }
     if (t.mode === "ball") return "Following the yellow ball. The joystick overrides it.";
+    // A problem with a follower on another computer, such as its clock
+    if (t.mode_detail) return t.mode_detail;
     // The detector's own status is shown in the person panel
     return "Following the enrolled person. The joystick overrides it.";
   }

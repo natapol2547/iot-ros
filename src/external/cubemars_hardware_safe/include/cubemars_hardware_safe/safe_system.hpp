@@ -9,10 +9,20 @@
 //
 //   * zero speed followed by zero current (release) to every motor of the component on
 //     deactivate, cleanup, shutdown, error and destruction;
-//   * a watchdog in read() that returns ERROR when a motor reports a fault code, stops
-//     sending status frames or (optional, per joint) pushes harder than stall_effort
-//     for stall_time_ms, so the controller manager stops the controllers that use the
-//     component and calls on_error();
+//   * a watchdog in read() that returns ERROR when a motor reports a fault code or stops
+//     sending status frames, so the controller manager stops the controllers that use
+//     the component and calls on_error();
+//   * a stall guard (optional, per joint) for a joint that pushes harder than
+//     stall_effort for stall_time_ms. Up to stall_recoveries stalls within any 60 s only
+//     that joint is affected: zero speed for brake_time_ms, then zero current until
+//     stall_release_ms after the stall. Its position target then restarts from wherever
+//     the joint was left, so the motor gets no jump, and it follows its commands again,
+//     which usually takes it back to the aim it stalled on. The component, its
+//     controllers and /joint_states stay active, and the motor keeps its temporary
+//     origin, because a released motor keeps tracking its position while powered. The
+//     next stall within the 60 s stops the component like a fault. A stalled joint is
+//     usually one that was knocked or held by hand; one that keeps stalling is really
+//     blocked, or was zeroed in the wrong pose;
 //   * no command frames at all unless the component is active;
 //   * zero speed followed by release to a joint whose controller lets go of it while the
 //     component stays active (a controller deactivated or switched off by the controller
@@ -21,9 +31,11 @@
 //   * a per-joint direction: commands and states are negated between ros2_control and
 //     the upstream plugin, so a mirror-mounted motor needs no negative gear_ratio;
 //   * for joints with a position command interface: every command is clamped to the
-//     URDF position limits and slew-limited at the URDF velocity limit, starting from the
-//     measured position, so the motor's position loop (servo mode 4, which runs at full
-//     speed) never receives a jump;
+//     URDF position limits and slewed at the URDF velocity limit and, when
+//     max_acceleration is set, at that acceleration (slew.hpp), starting from the
+//     measured position. The motor's position loop (servo mode 4, which runs at full speed
+//     and acceleration) then never receives a jump, nor with max_acceleration a target
+//     that starts, stops or reverses within one cycle;
 //   * zero_on_activate: the motor gets a temporary origin (servo mode 5) on activation,
 //     so the pose the joint is in at that moment becomes position 0. For single-encoder
 //     motors such as the AK45-10, which forget their position at power-off.
@@ -34,9 +46,15 @@
 // Joint parameters, in addition to the upstream ones:
 //   direction          1 (default) or -1: the sign between the motor and the joint
 //   zero_on_activate   true or false (default): set a temporary origin on activation
+//   max_acceleration   rad/s^2 limit of the position target's acceleration; 0 or absent
+//                      (default) slews at the velocity limit alone
 //   stall_effort       |effort| in Nm above which the joint counts as stalled; 0 or
 //                      absent (default) disables the stall guard
 //   stall_time_ms      how long the effort may stay above stall_effort (default 500)
+//   stall_release_ms   how long a stalled joint stays released, brake_time_ms included,
+//                      before it is driven again (default 1000)
+//   stall_recoveries   how many stalls within any 60 s the joint recovers from; the next
+//                      one stops the component (default 0: every stall stops it)
 
 #ifndef CUBEMARS_HARDWARE_SAFE__SAFE_SYSTEM_HPP_
 #define CUBEMARS_HARDWARE_SAFE__SAFE_SYSTEM_HPP_
@@ -128,10 +146,15 @@ private:
     double min_position = -std::numeric_limits<double>::infinity();
     double max_position = std::numeric_limits<double>::infinity();
     double max_velocity = 0.0;
+    // 0 slews at the velocity limit alone
+    double max_acceleration = 0.0;
     // A controller holds the position command interface
     bool position_claimed = false;
-    // Last position target sent to the motor, in the joint frame
+    // Last position target sent to the motor and the velocity of its last step, in the
+    // joint frame. Wherever the target is reset to the measured position, the velocity is
+    // reset to 0
     double target = kNaN;
+    double target_velocity = 0.0;
 
     // No controller commands the joint any more: write() sends zero speed until
     // release_at, then zero current
@@ -143,6 +166,18 @@ private:
     std::chrono::milliseconds stall_time{500};
     bool over_effort = false;
     Clock::time_point over_effort_since{};
+    std::chrono::milliseconds stall_release{1000};
+    std::size_t stall_recoveries = 0;
+    // Times of the stalls recovered from within the last kStallWindow, oldest first.
+    // Reserved in on_init, so that recording a stall in read() never allocates
+    std::vector<Clock::time_point> stall_history;
+    // Recovering from a stall: write() sends zero speed until brake_time_ after stalled_at,
+    // then zero current until stall_release after stalled_at (and at least once), and then
+    // resumes. Nothing else is sent to the motor meanwhile, and its stall check is
+    // suspended. recovery_released: a zero-current frame has been sent
+    bool recovering = false;
+    bool recovery_released = false;
+    Clock::time_point stalled_at{};
 
     // Latest status frame from our own socket
     bool has_status = false;
@@ -175,12 +210,16 @@ private:
   void stop_motors(const char * reason);
   // One cycle of the non-blocking stop of a joint that no controller commands any more.
   void continue_release(Joint & joint, Clock::time_point now);
+  // One cycle of the non-blocking recovery of a stalled joint; clears joint.recovering
+  // once the joint is driven again.
+  void continue_recovery(Joint & joint, Clock::time_point now);
   // Read every buffered status frame into joints_. False after a socket error.
   bool drain_status();
   // Drain status frames; false (after logging why) on a fault code or a silent motor.
   bool motors_healthy();
-  // False (after logging why) when a joint has pushed harder than stall_effort for
-  // longer than stall_time.
+  // Checks every joint with a stall guard. A joint that has pushed harder than
+  // stall_effort for stall_time starts its recovery, or, after stall_recoveries stalls
+  // within kStallWindow, makes this return false (after logging why).
   bool efforts_ok();
   // Wait up to timeout for a status frame from every motor; false after logging which
   // motors are silent or report a fault.

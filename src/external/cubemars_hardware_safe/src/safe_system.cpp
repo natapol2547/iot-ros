@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cubemars_hardware_safe/slew.hpp"
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "joint_limits/joint_limits.hpp"
 #include "joint_limits/joint_limits_urdf.hpp"
@@ -53,6 +55,10 @@ constexpr std::chrono::milliseconds kPollPeriod{5};
 constexpr double kZeroToleranceDeg = 1.0;
 // Longest period one write() slews over, so a late cycle cannot become a jump
 constexpr double kMaxSlewPeriod = 0.05;
+// A joint recovers from at most stall_recoveries stalls within this window; the next one
+// stops the component. A few stalls a minute are knocks or a hand on the gizmo, more mean
+// that the joint is really blocked or was zeroed in the wrong pose
+constexpr std::chrono::seconds kStallWindow{60};
 
 const char * fault_text(std::uint8_t code)
 {
@@ -73,6 +79,17 @@ double degrees(double radians)
   return radians * 180.0 / M_PI;
 }
 
+// "12.3 deg", or "none" for NaN (no target or no command), into a caller's buffer so that
+// the stall messages in read() need no allocation of their own
+const char * degrees_text(double radians, char * buffer, std::size_t size)
+{
+  if (std::isnan(radians)) {
+    return "none";
+  }
+  std::snprintf(buffer, size, "%.1f deg", degrees(radians));
+  return buffer;
+}
+
 bool parse_ms(
   const std::unordered_map<std::string, std::string> & parameters, const std::string & name,
   std::chrono::milliseconds & value, const std::string & owner, const rclcpp::Logger & logger)
@@ -90,6 +107,29 @@ bool parse_ms(
     return true;
   } catch (const std::exception &) {
     RCLCPP_FATAL(logger, "%s: parameter %s must be a positive integer, got '%s'",
+      owner.c_str(), name.c_str(), it->second.c_str());
+    return false;
+  }
+}
+
+bool parse_count(
+  const std::unordered_map<std::string, std::string> & parameters, const std::string & name,
+  std::size_t & value, const std::string & owner, const rclcpp::Logger & logger)
+{
+  const auto it = parameters.find(name);
+  if (it == parameters.end()) {
+    return true;
+  }
+  try {
+    std::size_t used = 0;
+    const long parsed = std::stol(it->second, &used);
+    if (used != it->second.size() || parsed < 0) {
+      throw std::out_of_range(name);
+    }
+    value = static_cast<std::size_t>(parsed);
+    return true;
+  } catch (const std::exception &) {
+    RCLCPP_FATAL(logger, "%s: parameter %s must be an integer of 0 or more, got '%s'",
       owner.c_str(), name.c_str(), it->second.c_str());
     return false;
   }
@@ -253,9 +293,17 @@ hardware_interface::CallbackReturn SafeCubeMarsSystemHardware::on_init(
         joint.max_position = limits.max_position;
       }
       joint.max_velocity = limits.max_velocity;
-      RCLCPP_INFO(
-        get_logger(), "%s: position commands clamped to [%.3f, %.3f] rad, at most %.3f rad/s",
-        joint.name.c_str(), joint.min_position, joint.max_position, joint.max_velocity);
+      if (joint.max_acceleration > 0.0) {
+        RCLCPP_INFO(
+          get_logger(), "%s: position commands clamped to [%.3f, %.3f] rad, at most %.3f rad/s "
+          "and %.3f rad/s^2", joint.name.c_str(), joint.min_position, joint.max_position,
+          joint.max_velocity, joint.max_acceleration);
+      } else {
+        RCLCPP_INFO(
+          get_logger(), "%s: position commands clamped to [%.3f, %.3f] rad, at most %.3f rad/s, "
+          "no acceleration limit", joint.name.c_str(), joint.min_position, joint.max_position,
+          joint.max_velocity);
+      }
     }
   }
 
@@ -265,6 +313,41 @@ hardware_interface::CallbackReturn SafeCubeMarsSystemHardware::on_init(
     get_logger()))
   {
     return hardware_interface::CallbackReturn::ERROR;
+  }
+
+  for (auto & joint : joints_) {
+    if (joint.stall_effort <= 0.0) {
+      continue;
+    }
+    if (joint.stall_recoveries > 0 && joint.stall_release <= brake_time_) {
+      // The release is what lets a knocked or held joint settle, so it must outlast the
+      // zero-speed phase
+      RCLCPP_FATAL(
+        get_logger(), "%s: stall_release_ms (%ld) must be longer than brake_time_ms (%ld).",
+        joint.name.c_str(), static_cast<long>(joint.stall_release.count()),
+        static_cast<long>(brake_time_.count()));
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+    // Reserved here so that recording a stall in read() never allocates. A stall cannot
+    // start while the previous recovery runs, so no more than this fit in kStallWindow
+    const auto per_window = static_cast<std::size_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(kStallWindow).count() /
+      joint.stall_release.count()) + 1;
+    joint.stall_history.clear();
+    joint.stall_history.reserve(std::min(joint.stall_recoveries, per_window));
+    if (joint.stall_recoveries > 0) {
+      RCLCPP_INFO(
+        get_logger(), "%s: stall guard at %.2f Nm for %ld ms; releases the joint for %ld ms "
+        "after each of up to %zu stalls within %ld s, stops %s on the next one",
+        joint.name.c_str(), joint.stall_effort, static_cast<long>(joint.stall_time.count()),
+        static_cast<long>(joint.stall_release.count()), joint.stall_recoveries,
+        static_cast<long>(kStallWindow.count()), info_.name.c_str());
+    } else {
+      RCLCPP_INFO(
+        get_logger(), "%s: stall guard at %.2f Nm for %ld ms; any stall stops %s",
+        joint.name.c_str(), joint.stall_effort, static_cast<long>(joint.stall_time.count()),
+        info_.name.c_str());
+    }
   }
   return hardware_interface::CallbackReturn::SUCCESS;
 }
@@ -283,9 +366,18 @@ bool SafeCubeMarsSystemHardware::parse_joint(
     !parse_double(parameters, "enc_off", joint.enc_off, joint.name, logger) ||
     !parse_double(parameters, "direction", joint.direction, joint.name, logger) ||
     !parse_bool(parameters, "zero_on_activate", joint.zero_on_activate, joint.name, logger) ||
+    !parse_double(parameters, "max_acceleration", joint.max_acceleration, joint.name, logger) ||
     !parse_double(parameters, "stall_effort", joint.stall_effort, joint.name, logger) ||
-    !parse_double(parameters, "stall_time_ms", stall_time_ms, joint.name, logger))
+    !parse_double(parameters, "stall_time_ms", stall_time_ms, joint.name, logger) ||
+    !parse_ms(parameters, "stall_release_ms", joint.stall_release, joint.name, logger) ||
+    !parse_count(parameters, "stall_recoveries", joint.stall_recoveries, joint.name, logger))
   {
+    return false;
+  }
+  if (joint.max_acceleration < 0.0) {
+    RCLCPP_FATAL(
+      logger, "%s: max_acceleration must be 0 (off) or positive, got '%s'",
+      joint.name.c_str(), parameters.at("max_acceleration").c_str());
     return false;
   }
   joint.can_id = static_cast<std::uint32_t>(can_id);
@@ -485,15 +577,21 @@ hardware_interface::CallbackReturn SafeCubeMarsSystemHardware::on_activate(
     joint.command_effort = kNaN;
     joint.over_effort = false;
     joint.releasing = false;
+    // A new activation starts with a clean stall record: the stalls before a deactivation
+    // or a stop were dealt with by it
+    joint.recovering = false;
+    joint.recovery_released = false;
+    joint.stall_history.clear();
   }
   stopped_ = false;
   if (!zero_joints()) {
     stop_motors("activation failed");
     return hardware_interface::CallbackReturn::ERROR;
   }
-  // Position targets start where the joints are
+  // Position targets start where the joints are, at rest
   for (auto & joint : joints_) {
     joint.target = joint.position_commanded ? measured_position(joint) : kNaN;
+    joint.target_velocity = 0.0;
   }
   active_ = true;
   return hardware_interface::CallbackReturn::SUCCESS;
@@ -559,10 +657,12 @@ hardware_interface::return_type SafeCubeMarsSystemHardware::perform_command_mode
       joint.command_effort = kNaN;
       joint.position_claimed = false;
     }
-    if (stopped && !started && active_) {
+    if (stopped && !started && active_ && !joint.recovering) {
       // Its controller let go of the joint while the component stays active. The upstream
       // plugin sends nothing for it from now on, so the motor would keep its last speed or
-      // current until its own CAN timeout. write() stops it without blocking the loop
+      // current until its own CAN timeout. write() stops it without blocking the loop.
+      // A recovering joint is already being stopped and released by its recovery, which
+      // then leaves it released because no controller claims it
       joint.releasing = true;
       joint.release_at = Clock::now() + brake_time_;
       RCLCPP_WARN(
@@ -576,9 +676,10 @@ hardware_interface::return_type SafeCubeMarsSystemHardware::perform_command_mode
       joint.position_claimed = std::find(
         start_interfaces.begin(), start_interfaces.end(), position) != start_interfaces.end();
       if (joint.position_claimed) {
-        // The new controller starts from where the joint is; NaN (no status yet) makes
-        // write() retry
+        // The new controller starts from where the joint is, at rest; NaN (no status yet)
+        // makes write() retry. A recovering joint resets its target again when it resumes
         joint.target = measured_position(joint);
+        joint.target_velocity = 0.0;
       }
     }
   }
@@ -619,6 +720,17 @@ hardware_interface::return_type SafeCubeMarsSystemHardware::write(
   const double dt = std::clamp(period.seconds(), 0.0, kMaxSlewPeriod);
   const auto now = Clock::now();
   for (auto & joint : joints_) {
+    if (joint.recovering) {
+      continue_recovery(joint, now);
+    }
+    if (joint.recovering) {
+      // The recovery sends this joint's only frames. The upstream plugin skips NaN
+      // commands, so whatever its controller asks for meanwhile is not passed on
+      set_base_command(joint.base_command.position, kNaN);
+      set_base_command(joint.base_command.velocity, kNaN);
+      set_base_command(joint.base_command.effort, kNaN);
+      continue;
+    }
     if (joint.releasing) {
       continue_release(joint, now);
     }
@@ -633,17 +745,35 @@ hardware_interface::return_type SafeCubeMarsSystemHardware::write(
     if (joint.position_claimed) {
       if (std::isnan(joint.target)) {
         joint.target = measured_position(joint);
+        joint.target_velocity = 0.0;
       }
       if (!std::isnan(joint.target)) {
-        // A NaN command (no command from the controller yet) holds the current target
+        const SlewState current{joint.target, joint.target_velocity};
+        SlewState next = current;
         if (!std::isnan(joint.command_position)) {
-          double wanted = joint.command_position;
+          double goal = joint.command_position;
           if (joint.has_position_limits) {
-            wanted = std::clamp(wanted, joint.min_position, joint.max_position);
+            goal = std::clamp(goal, joint.min_position, joint.max_position);
           }
-          const double step = joint.max_velocity * dt;
-          joint.target += std::clamp(wanted - joint.target, -step, step);
+          next = slew_toward(current, goal, joint.max_velocity, joint.max_acceleration, dt);
+        } else {
+          // No command from the controller (yet): hold the target, after braking it to a
+          // stop if it still moves
+          next = slew_to_stop(current, joint.max_acceleration, dt);
         }
+        if (joint.has_position_limits) {
+          // Braking from a reversed goal can carry the target past a limit; it stops there
+          // instead. A target that already lies outside the limits (the joint was moved
+          // there by hand) may move back in but not further out
+          const double low = std::min(joint.min_position, current.position);
+          const double high = std::max(joint.max_position, current.position);
+          if (next.position < low || next.position > high) {
+            next.position = std::clamp(next.position, low, high);
+            next.velocity = 0.0;
+          }
+        }
+        joint.target = next.position;
+        joint.target_velocity = next.velocity;
         position = joint.direction * joint.target;
       }
     }
@@ -770,11 +900,66 @@ void SafeCubeMarsSystemHardware::continue_release(Joint & joint, Clock::time_poi
   }
 }
 
+void SafeCubeMarsSystemHardware::continue_recovery(Joint & joint, Clock::time_point now)
+{
+  if (now < joint.stalled_at + brake_time_) {
+    // Zero speed first, as in stop_motors(), so that the motor brakes instead of coasting
+    // when its current is cut
+    send_int32((kModeSpeed << 8) | joint.can_id, 0);
+    return;
+  }
+  if (now < joint.stalled_at + joint.stall_release || !joint.recovery_released) {
+    // Zero current every cycle rather than once: a lost frame would otherwise leave the
+    // motor holding zero speed against whatever blocked or moved it. At least one such
+    // frame goes out even when a late cycle skipped the whole release window (a
+    // stall_release_ms only a little longer than brake_time_ms), so that the joint never
+    // goes straight from zero speed back to holding a position
+    const bool first = !joint.recovery_released;
+    joint.recovery_released = true;
+    if (!send_int32((kModeCurrent << 8) | joint.can_id, 0) && first) {
+      RCLCPP_ERROR(
+        get_logger(), "Could not release %s (CAN ID %u) on '%s': %s", joint.name.c_str(),
+        joint.can_id, interface_.c_str(), std::strerror(errno));
+    }
+    return;
+  }
+  // The target restarts from wherever the joint was left, at rest, so the motor gets no
+  // jump towards the target it stalled on. From there the slew in write() takes the joint
+  // back to its command at the velocity and acceleration limits
+  const double measured = measured_position(joint);
+  if (joint.position_commanded && std::isnan(measured)) {
+    return;
+  }
+  joint.recovering = false;
+  joint.recovery_released = false;
+  joint.over_effort = false;
+  joint.target = joint.position_commanded ? measured : kNaN;
+  joint.target_velocity = 0.0;
+  if (joint.position_claimed) {
+    RCLCPP_INFO(
+      get_logger(), "%s (CAN ID %u) recovered from the stall: it resumes from %.1f deg, where "
+      "it was left, and follows its position commands again", joint.name.c_str(),
+      joint.can_id, degrees(measured));
+  } else if (joint.position_commanded) {
+    RCLCPP_INFO(
+      get_logger(), "%s (CAN ID %u) recovered from the stall at %.1f deg. No controller "
+      "commands it, so it stays released until one does", joint.name.c_str(), joint.can_id,
+      degrees(measured));
+  } else {
+    RCLCPP_INFO(
+      get_logger(), "%s (CAN ID %u) recovered from the stall at %.1f deg and follows its "
+      "commands again", joint.name.c_str(), joint.can_id, degrees(measured));
+  }
+}
+
 void SafeCubeMarsSystemHardware::stop_motors(const char * reason)
 {
   stopped_ = true;
   for (auto & joint : joints_) {
+    // The stop below supersedes a release or a stall recovery in progress
     joint.releasing = false;
+    joint.recovering = false;
+    joint.recovery_released = false;
   }
   if (socket_ < 0) {
     return;
@@ -893,7 +1078,9 @@ bool SafeCubeMarsSystemHardware::efforts_ok()
 {
   const auto now = Clock::now();
   for (auto & joint : joints_) {
-    if (joint.stall_effort <= 0.0 || !joint.has_status) {
+    // A recovering joint is released on purpose, so its effort says nothing until it holds
+    // a position again
+    if (joint.stall_effort <= 0.0 || !joint.has_status || joint.recovering) {
       continue;
     }
     // Same conversion as the upstream plugin: current [0.01 A] * kt * gear_ratio
@@ -909,16 +1096,60 @@ bool SafeCubeMarsSystemHardware::efforts_ok()
     }
     const auto held =
       std::chrono::duration_cast<std::chrono::milliseconds>(now - joint.over_effort_since);
-    if (held >= joint.stall_time) {
+    if (held < joint.stall_time) {
+      continue;
+    }
+    joint.over_effort = false;
+
+    // Forget the stalls that left the window; the history is oldest first, and erasing
+    // never allocates
+    auto & history = joint.stall_history;
+    history.erase(
+      history.begin(), std::find_if(history.begin(), history.end(),
+      [now](Clock::time_point stall) {return now - stall < kStallWindow;}));
+    const std::size_t stall = history.size() + 1;
+
+    char at[32];
+    char target[32];
+    char command[32];
+    const char * at_text = degrees_text(measured_position(joint), at, sizeof(at));
+    const char * target_text = degrees_text(joint.target, target, sizeof(target));
+    const char * command_text = degrees_text(joint.command_position, command, sizeof(command));
+
+    if (stall > joint.stall_recoveries) {
       RCLCPP_FATAL(
         get_logger(),
-        "%s (CAN ID %u) has pushed with %.2f Nm (stall_effort %.2f Nm) for %ld ms: it is "
-        "blocked or against a hard stop, for example because its zero was set in the wrong "
-        "pose. Stopping the motors of %s.",
+        "%s (CAN ID %u) has pushed with %.2f Nm (stall_effort %.2f Nm) for %ld ms at %s "
+        "(target %s, command %s, velocity %.2f rad/s). This is stall %zu within %ld s and it "
+        "recovers from at most %zu (stall_recoveries): it is blocked or against a hard stop, "
+        "for example because its zero was set in the wrong pose. Stopping the motors of %s.",
         joint.name.c_str(), joint.can_id, effort, joint.stall_effort,
-        static_cast<long>(held.count()), info_.name.c_str());
+        static_cast<long>(held.count()), at_text, target_text, command_text,
+        joint.state_velocity, stall, static_cast<long>(kStallWindow.count()),
+        joint.stall_recoveries, info_.name.c_str());
       return false;
     }
+
+    // The capacity reserved in on_init holds every stall that fits in the window; dropping
+    // the oldest is only a guard against allocating here
+    if (!history.empty() && history.size() == history.capacity()) {
+      history.erase(history.begin());
+    }
+    history.push_back(now);
+    joint.recovering = true;
+    joint.recovery_released = false;
+    joint.stalled_at = now;
+    joint.releasing = false;
+    RCLCPP_WARN(
+      get_logger(),
+      "%s (CAN ID %u) has pushed with %.2f Nm (stall_effort %.2f Nm) for %ld ms at %s "
+      "(target %s, command %s, velocity %.2f rad/s). Stall %zu of %zu allowed per minute: "
+      "releasing it for %ld ms (zero speed for %ld ms, then zero current), then it resumes "
+      "from where it is and follows its commands again.",
+      joint.name.c_str(), joint.can_id, effort, joint.stall_effort,
+      static_cast<long>(held.count()), at_text, target_text, command_text,
+      joint.state_velocity, stall, joint.stall_recoveries,
+      static_cast<long>(joint.stall_release.count()), static_cast<long>(brake_time_.count()));
   }
   return true;
 }

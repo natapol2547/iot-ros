@@ -150,14 +150,14 @@
         <parent link="gizmo_yaw_link" />
         <child link="gizmo_pitch_link" />
         <axis xyz="0 1 0" />
-        <limit effort="10" velocity="1" lower="-0.785398" upper="0" />
+        <limit effort="10" velocity="0.6" lower="-0.785398" upper="0" />
     </joint>
     <joint name="gizmo_yaw_joint" type="revolute">
         <origin xyz="0 0 0.048" rpy="0 0 0" />
         <parent link="base_link" />
         <child link="gizmo_yaw_link" />
         <axis xyz="0 0 1" />
-        <limit effort="10" velocity="1" lower="-0.785398" upper="0.785398" />
+        <limit effort="10" velocity="0.6" lower="-0.785398" upper="0.785398" />
     </joint>
     <joint name="wheel_joint_left" type="continuous">
         <origin xyz="0 0.167 0.0395" rpy="1.570796 0 -3.141593" />

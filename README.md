@@ -1,5 +1,7 @@
 # iot_robot
 
+Mambo is Goo Goo Ga Ga
+
 A differential-drive robot with a pan/tilt camera, built on ROS 2 Jazzy and simulated in MuJoCo.
 The goal is vision-based following: first a yellow ball, then a specific person recognised by
 appearance, with distance estimated from a single camera.
@@ -111,6 +113,7 @@ pixi run ros2 run rqt_image_view rqt_image_view /ball/debug_image
 | `follow` | Ball detector + target follower |
 | `person` | Laptop webcam + person detector (Step 6) |
 | `follow-person` | Person detector + target follower in the sim (Step 6b) |
+| `follow-person-remote` | Person detector + target follower on the laptop for the real robot ([person following on the laptop](#person-following-on-the-laptop)) |
 | `enroll` | Calls `/person_detector/enroll`: remember the person nearest the image centre (Step 7) |
 | `forget` | Calls `/person_detector/forget`: clear the remembered person |
 | `bench-person` | Times every stage of the person detector on this computer and estimates its rate ([Running it on the Pi 4](#running-it-on-the-pi-4)) |
@@ -310,7 +313,9 @@ estimate against the depth camera. The error is below 1.5 % from 0.95 m to 3.7 m
 - **Accuracy:** after webcam calibration, distances at 1, 2 and 3 m matched a tape measure with
   the default `torso_ratio` of 0.29.
 - **Speed:** about 6–8 Hz on the development laptop while the simulation is running, and an
-  estimated 4–8 Hz on the Pi 4 (below). `pixi run -e robot bench-person` measures it.
+  estimated 4–8 Hz on the Pi 4 (below). `pixi run -e robot bench-person` measures it. The
+  robot's Pi, held at 600 MHz by an under-voltage supply, measured about 1 Hz, so person
+  following runs on the laptop ([below](#person-following-on-the-laptop)).
 
 #### Running it on the Pi 4
 
@@ -353,6 +358,75 @@ in `odom` between them; 8–10 Hz is comfortable. The Pi 4 should manage, with l
   - Not worth it here: the Raspberry Pi AI Camera (works on a Pi 4, but only YOLO11n-pose,
     quantized, at about 16 fps), a Coral USB accelerator (no current Python support), a
     Jetson Orin Nano (now $399, and a different camera stack).
+
+#### Person following on the laptop
+
+The detector and the follower can run on the laptop against the real robot. The Pi keeps
+the camera, the motors, the safety stops and the web page; the laptop receives the camera
+as JPEG and sends back velocity and gizmo commands.
+
+| | Pi 4 at 600 MHz (under-voltage) | Laptop, CPU only |
+|---|---|---|
+| Pose model per frame (`bench-person`) | 780 ms | 12 ms |
+| Detections per second, robot camera | about 1 | 16–17, every frame the Pi encodes |
+
+1. On the robot, set `IOT_ROBOT_ARGS=remote_person:=true` in `/etc/default/iot-robot` and
+   restart the service. Person mode on the web page then waits for the laptop instead of
+   starting the follower on the Pi.
+2. On the laptop: `pixi run follow-person-remote`. Its `ROS_DOMAIN_ID` must match the
+   robot's (`/etc/default/iot-robot`, 0 by default); a laptop on another domain leaves the
+   page at "Waiting for the person follower on the laptop".
+3. Choose Person on the web page. Raise both hands for 2 s to enroll.
+
+The laptop nodes run only while the web page is in person mode. The page publishes its
+mode on `/follow/mode` four times a second (`follow_gate.py`); the detector unsubscribes from
+the camera and the follower stops publishing within 1 s of hearing another mode or nothing,
+so closing the page, stopping the service or losing the link stops the follower, and
+`twist_mux` then lets the robot brake. While the detector is unsubscribed, the Pi does not
+encode JPEG at all.
+
+**Network.** Discovery uses multicast, so on the same Wi-Fi nothing else is needed, unless
+the Wi-Fi keeps its clients apart, as campus networks often do (`tailscale status` then
+shows `relay` even with both computers on the same network). In that case, or on
+different networks, connect both computers to Tailscale and give each the other's Tailscale
+address, since Tailscale carries no multicast:
+
+```bash
+# robot, /etc/default/iot-robot, then sudo systemctl restart iot-robot
+ROS_STATIC_PEERS=<laptop's Tailscale address>
+# laptop
+ROS_STATIC_PEERS=<robot's Tailscale address> pixi run follow-person-remote
+```
+
+- **The robot's nodes must start after Tailscale is up.** Fast DDS announces only the
+  addresses a node had when it started, so the laptop cannot reach a node that started
+  before `tailscale0` had its address. The laptop then sees only some of the robot's nodes
+  (`ros2 node list` lacks `robot_state_publisher`), and the detector logs
+  `TF lookup failed: "base_link" ... does not exist`. With `ROS_STATIC_PEERS` set, the
+  service waits up to 60 s for Tailscale at boot; if Tailscale took longer,
+  `sudo systemctl restart iot-robot` fixes it. A service installed before this wait was
+  added needs `sudo deploy/install.sh` again.
+- When the networks block a direct path, Tailscale relays the traffic (`tailscale status`
+  shows `relay`). Measured through a relay: about 8 Mbit/s and 65 ms each way. The camera
+  at 640 x 480, JPEG quality 80 (`camera.yaml`), is 55 KB a frame, about 7 Mbit/s at 16 Hz,
+  and arrived at the full 16 Hz. At the default quality of 95 a frame is 137 KB, too much
+  even for 2.4 GHz Wi-Fi: frames split into many packets and one lost packet loses the frame.
+- **Clocks must agree within a few tenths of a second.** `diff_drive_controller` drops
+  commands stamped more than 0.5 s ago (`cmd_vel_timeout`), so a laptop clock 1.5 s behind
+  the Pi's leaves the robot standing still, and one ahead keeps it driving after the laptop
+  stops. The web page reports a clock more than 0.25 s off. Check with `timedatectl`
+  ("System clock synchronized: yes"). Some networks block the default `ntp.ubuntu.com`;
+  another server fixes it:
+
+  ```bash
+  sudo mkdir -p /etc/systemd/timesyncd.conf.d
+  printf '[Time]\nNTP=time.google.com pool.ntp.org\n' |
+    sudo tee /etc/systemd/timesyncd.conf.d/ntp.conf
+  sudo systemctl restart systemd-timesyncd
+  ```
+- Turn off Wi-Fi power saving on the Pi, which otherwise delays packets to it by up to
+  a beacon interval: `sudo nmcli connection modify <Wi-Fi connection> 802-11-wireless.powersave 2`,
+  then `sudo nmcli connection up <Wi-Fi connection>`.
 
 #### Exporting the model
 
@@ -641,18 +715,21 @@ pixi run -e robot robot          # everything; the web page is on http://<pi>.lo
   (`GizmoSystem`) are two `ros2_control` hardware components that stop independently. The
   wrapper stops a component's motors (zero speed for 300 ms, then release) when it is
   deactivated or shut down, when one of its motors reports a fault or sends no status for
-  100 ms, and when a gizmo motor stalls. `robot.launch.py` sends the same stop if
-  `ros2_control_node` exits for any reason, and the systemd service runs `cubemars_tool stop`
-  after every stop. After a fault, a silent motor or the hardware E-stop, the stop is latched
-  until the robot is restarted. The motors' own CAN timeout must also be set in R-Link; it is
-  the only stop if the Pi or the CAN link dies. `send_can_status` must be enabled there too,
+  100 ms, and when a gizmo motor keeps stalling (a stalled gizmo joint first only goes limp
+  for a second and then moves back to its commanded aim from wherever it was left, up to 3
+  times a minute). `robot.launch.py` sends the same stop if `ros2_control_node` exits for
+  any reason, and the systemd service runs `cubemars_tool stop` after every stop. After a
+  fault, a silent motor, repeated stalls or the hardware E-stop, the stop is latched until
+  the robot is restarted. The motors' own CAN timeout must also be set in R-Link; it is the
+  only stop if the Pi or the CAN link dies. `send_can_status` must be enabled there too,
   and servo-mode speed is in electrical RPM, so `pole_pairs` needs checking.
 - **Gizmo:** `gizmo_controller` holds the yaw and pitch at the commanded position, clamped to
-  the URDF limits and at most 1 rad/s. The motors forget their position at power-off, so each
-  start of the robot software takes the gizmo's pose at that moment as yaw 0 and pitch 0
-  (camera straight ahead and level). Put the gizmo there before every start, including the
-  restart after the hardware E-stop ([docs/checklist.md](docs/checklist.md)).
-  `gizmo_mode` is `can` (the default) or `fixed`, which leaves the gizmo motors undriven.
+  the URDF limits and moved at most at 0.6 rad/s and 3 rad/s². The motors forget their
+  position at power-off, so each start of the robot software takes the gizmo's pose at that
+  moment as yaw 0 and pitch 0 (camera straight ahead and level). Put the gizmo there before
+  every start, including the restart after the hardware E-stop
+  ([docs/checklist.md](docs/checklist.md)). `gizmo_mode` is `can` (the default) or `fixed`,
+  which leaves the gizmo motors undriven.
 - **IMU:** `lsm9ds1_node` reads the LSM9DS1 on the Pi's I2C bus 1 and publishes
   `/imu/data_raw` and `/imu/mag`; `imu_filter_madgwick` adds the orientation on `/imu/data`.
   `robot.launch.py` starts both (`imu:=false` leaves them out); a missing sensor only logs a

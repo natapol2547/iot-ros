@@ -44,9 +44,10 @@ diff_drive_controller:
 # Pan/tilt position commands (std_msgs/Float64MultiArray on /gizmo_controller/commands,
 # [yaw, pitch] in rad), same as the simulation. Only loaded in gizmo_mode can. The motor
 # plugin clamps the commands to the URDF joint limits and moves at most at the URDF
-# velocity limit, so a jump in the command becomes a smooth move. With the real motors the
-# URDF switches the controller manager's joint limiter off for these joints (the plugin is
-# the only limiter), so enforce_command_limits applies to the wheels only
+# velocity limit and its max_acceleration, so a jump or a reversal of the command becomes a
+# smooth move. With the real motors the URDF switches the controller manager's joint
+# limiter off for these joints (the plugin is the only limiter), so enforce_command_limits
+# applies to the wheels only
 gizmo_controller:
   ros__parameters:
     type: position_controllers/JointGroupPositionController

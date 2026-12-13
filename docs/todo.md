@@ -283,8 +283,14 @@ range, where the stall guard stops it.
       from the web page while watching
       `pixi run -e robot ros2 topic echo /joint_states --field effort`. Set
       `stall_effort` in `src/iot_robot_bringup/urdf/iot_robot.urdf.xacro` (now 1.0 Nm,
-      held for `stall_time_ms` 500) well above the largest gizmo effort seen. Takes
-      effect at the next start.
+      held for `stall_time_ms` 500) well above the largest gizmo effort seen. Then follow
+      a person and watch for `has pushed with` in the log: each line gives the effort,
+      position, target, command and velocity at the stall. If stalls happen during normal
+      moves, lower `max_acceleration` (now 3.0 rad/s²) in the same file or `velocity` on
+      the gizmo joints in `src/iot_robot_description/urdf/robot.urdf.xacro` (now
+      0.6 rad/s). Check that a joint forced by hand recovers after `stall_release_ms`
+      (now 1000) and that the gizmo stops on the stall after `stall_recoveries` (now 3)
+      within a minute. Takes effect at the next start.
 - [ ] On the ground, slowly: drive 1 m straight, measured with a tape, and compare with
       `pixi run -e robot ros2 topic echo /diff_drive_controller/odom --field pose.pose.position`.
       A constant error: adjust `wheel_radius`; a curve: `wheel_separation` or a tyre

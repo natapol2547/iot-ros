@@ -95,6 +95,23 @@ def braking_distance(linear, reaction_time, deceleration):
     return distance
 
 
+def clock_warning(skew, tolerance):
+    """What to tell the user about a follower whose command stamps arrive `skew` s old.
+
+    None while the skew is within `tolerance`. A negative skew is a clock ahead of the
+    robot's.
+    """
+    if skew is None or abs(skew) <= tolerance:
+        return None
+    if skew > 0:
+        return (f"The laptop's clock is {skew:.1f} s behind the robot's, so the robot "
+                "ignores its commands. Sync the laptop's clock (README, person following "
+                "on the laptop).")
+    return (f"The laptop's clock is {-skew:.1f} s ahead of the robot's, so the robot keeps "
+            "driving that long after the laptop stops. Sync the laptop's clock (README, "
+            "person following on the laptop).")
+
+
 def is_missing(distance):
     """True for a stale reading (None) or one the sensor flagged as invalid (NaN)."""
     return distance is None or math.isnan(distance)
